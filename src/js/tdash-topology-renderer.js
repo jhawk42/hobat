@@ -139,7 +139,24 @@ export function buildTopologyHoverContent(title, isNode, closePopup) {
     const key = document.createElement("dt");
     const value = document.createElement("dd");
     key.textContent = line.slice(0, separator + 1);
-    value.textContent = line.slice(separator + 2);
+    const valueText = line.slice(separator + 2);
+    const bars = !isNode && /^(LQI(?: in| out)?|Link margin):$/.test(key.textContent)
+      ? valueText.match(/^(.*?)\s+(▂▄▆█|▂▄▆|▂▄|▂|_)$/)
+      : null;
+    if (bars) {
+      value.textContent = bars[1];
+      const indicator = document.createElement("span");
+      indicator.className = "topology-hover-signal";
+      indicator.setAttribute("aria-hidden", "true");
+      for (const _ of bars[2]) {
+        const bar = document.createElement("span");
+        bar.className = bars[2] === "_" ? "topology-hover-signal-zero" : "topology-hover-signal-bar";
+        indicator.append(bar);
+      }
+      value.append(indicator);
+    } else {
+      value.textContent = valueText;
+    }
     list.append(key, value);
   }
   content.append(list);

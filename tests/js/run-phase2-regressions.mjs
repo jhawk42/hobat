@@ -154,9 +154,28 @@ assert.equal(closes, 2);
 assert.equal(stopped, 2);
 assert.deepEqual(edgeHover.children[2].children.map(({ tagName, textContent }) => [tagName, textContent]), [
   ["dt", "from:"], ["dd", "<router>"], ["dt", "to:"], ["dd", "node"],
-  ["dt", "type:"], ["dd", "route"], ["dt", "LQI:"], ["dd", "3 ▂▄▆"],
+  ["dt", "type:"], ["dd", "route"], ["dt", "LQI:"], ["dd", "3"],
   ["dt", "Last RSSI:"], ["dd", "-65 dBm"],
 ]);
+const lqiIndicator = edgeHover.children[2].children[7].children[0];
+assert.equal(lqiIndicator.attributes["aria-hidden"], "true");
+assert.equal(lqiIndicator.children.length, 3);
+for (const [metrics, expected] of [
+  [{ lqi: 0, lqiIn: 1, lqiOut: 2, linkMargin: 9 }, [2, 1, 1, 1]],
+  [{ lqi: 3, linkMargin: 10 }, [3, 2]],
+  [{ lqi: 2, linkMargin: 20 }, [2, 3]],
+  [{ lqi: 1, linkMargin: 30 }, [1, 3]],
+  [{ linkMargin: 31 }, [4]],
+]) {
+  const hover = buildTopologyHoverContent(buildEdgeTitle(metrics), false);
+  const indicators = hover.children[2].children.filter((child) => child.children[0]?.className === "topology-hover-signal");
+  assert.deepEqual(indicators.map((child) => child.children[0].children.length), expected);
+}
+const zeroIndicator = buildTopologyHoverContent(buildEdgeTitle({ lqi: 0 }), false).children[2].children[1].children[0];
+assert.equal(zeroIndicator.children[0].className, "topology-hover-signal-zero");
+const noMetrics = buildTopologyHoverContent(buildEdgeTitle({ lastRssi: -65 }), false);
+assert.equal(noMetrics.children[2].children[1].textContent, "-65 dBm");
+assert.equal(noMetrics.children[2].children[1].children.length, 0);
 const missingRssi = buildTopologyHoverContent(buildEdgeTitle({lqi: 0, lastRssi: ""}), false);
 assert.equal(missingRssi.children[0].textContent, "Link: LQI: 0");
 const invalidRssi = buildTopologyHoverContent("LQI: 2 ▂▄\nLast RSSI: invalid dBm", false);
