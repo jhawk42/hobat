@@ -1,5 +1,5 @@
 name: Hobat
-version: "0.9.19"
+version: "0.9.20"
 slug: hobat
 description: Thread mesh dashboard and diagnostics toolkit
 url: "https://github.com/jhawk42/hobat"
@@ -13,7 +13,7 @@ boot: auto
 host_network: true
 docker_api: true
 environment:
-  TD_OTBR_CONTAINER_NAME: addon_core_openthread_border_router
+  TD_OTBR_CONTAINER_NAME: app_core_openthread_border_router
 options:
   ot_rest_listen_addr: 127.0.0.1
   ot_rest_listen_port: 8081
