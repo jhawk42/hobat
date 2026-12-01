@@ -286,3 +286,13 @@ REST, or HA coverage failures remain in force. See
 the [health guide](thread_network_health.md#unified-health-qualification) and
 the [zero-IID investigation](../plan/hobat-plan/datasource-otbr-restapi/2026_10_otbr_restapi_child_tlv_response_experiment.md)
 for the discovery evidence and repair context.
+
+## Notes: Run Summary 
+Keep complete INFO-level service/container logs and an export path that retains
+at least five distinct selected run dates. Use correlated run, command and
+collector evidence for an offline Run Summary; terminal Job metadata is not
+a full capture, and the legacy updater cannot ingest structured scheduler
+records without separate parser work. Verify collection budgets against
+retained timings before migration. Stop the enabled server before restoring
+its directory; pause is insufficient. Backups exclude scheduler runtime state
+and restore preserves the target's local slot claims.
