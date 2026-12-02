@@ -41,6 +41,22 @@ def test_invalid_settings_rejected_even_when_disabled(env):
         SchedulerSettings.from_env(False, env)
 
 
+def test_settings_defaults_and_environment_overrides():
+    defaults = SchedulerSettings.from_env(False, {})
+    assert defaults == SchedulerSettings()
+    assert (defaults.start_time, defaults.device_label_mode, defaults.device_label_max_age) == (
+        time(4, 25), "off", 86400,
+    )
+    configured = SchedulerSettings.from_env(False, {
+        "TD_SCHEDULER_START_TIME": "12:30",
+        "TD_SCHEDULER_DEVICE_LABEL_MODE": "report",
+        "TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS": "3600",
+    })
+    assert (configured.start_time, configured.device_label_mode, configured.device_label_max_age) == (
+        time(12, 30), "report", 3600,
+    )
+
+
 def test_configured_retention_only_adds_cli_override_when_supplied():
     assert ENABLED.ext_pan_id == "0123456789abcdef"
     assert ENABLED.keep_days == 10

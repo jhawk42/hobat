@@ -20,24 +20,34 @@ _LOG = logging.getLogger(__name__)
 _UTC = timezone.utc
 _STATE_LIMIT = 16_384
 _RUN_COUNTS = ("command_count", "skip_count", "failure_count", "cancelled_count")
+
+# Environment variables and default values
 ENABLED_ENV = "TD_SCHEDULER_ENABLED"
+START_TIME_ENV = "TD_SCHEDULER_START_TIME"
+DEFAULT_START_TIME = "04:25"
+KEEP_DAYS_ENV = "TD_SCHEDULER_KEEP_DAYS"
+DEVICE_LABEL_MODE_ENV = "TD_SCHEDULER_DEVICE_LABEL_MODE"
+DEFAULT_DEVICE_LABEL_MODE = "off"
+DEVICE_LABEL_MODES = ("off", "report", "apply")
+DEVICE_LABEL_MAX_AGE_SECONDS_ENV = "TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS"
+DEFAULT_DEVICE_LABEL_MAX_AGE_SECONDS = "86400"
 
 
 @dataclass(frozen=True)
 class SchedulerSettings:
     enabled: bool = False
-    start_time: time = time(4, 25)
+    start_time: time = time.fromisoformat(DEFAULT_START_TIME)
     retention_override: int | None = None
     ext_pan_id: str | None = None
-    device_label_mode: str = "off"
-    device_label_max_age: int = 86400
+    device_label_mode: str = DEFAULT_DEVICE_LABEL_MODE
+    device_label_max_age: int = int(DEFAULT_DEVICE_LABEL_MAX_AGE_SECONDS)
 
     @classmethod
     def from_env(cls, enabled: bool, env: Mapping[str, str]) -> "SchedulerSettings":
-        start = env.get("TD_SCHEDULER_START_TIME", "04:25")
+        start = env.get(START_TIME_ENV, DEFAULT_START_TIME)
         if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", start):
-            raise ValueError("TD_SCHEDULER_START_TIME must use 24-hour HH:MM")
-        raw_days = env.get("TD_SCHEDULER_KEEP_DAYS")
+            raise ValueError(f"{START_TIME_ENV} must use 24-hour HH:MM")
+        raw_days = env.get(KEEP_DAYS_ENV)
         override = None
         if raw_days is not None:
             try:
@@ -45,23 +55,26 @@ class SchedulerSettings:
             except ValueError:
                 override = 0
             if override < 1:
-                raise ValueError("TD_SCHEDULER_KEEP_DAYS must be a positive integer")
+                raise ValueError(f"{KEEP_DAYS_ENV} must be a positive integer")
         ext_pan_id = None
         if enabled:
             try:
                 ext_pan_id = canonical_ext_pan_id(env.get(TD_EXT_PAN_ID_ENV_VAR))
             except ValueError as exc:
                 raise ValueError("Enabled scheduler requires a valid TD_EXT_PAN_ID") from exc
-        label_mode = env.get("TD_SCHEDULER_DEVICE_LABEL_MODE", "off")
-        if label_mode not in ("off", "report", "apply"):
-            raise ValueError("TD_SCHEDULER_DEVICE_LABEL_MODE must be off, report, or apply")
-        raw_age = env.get("TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS", "86400")
+        label_mode = env.get(DEVICE_LABEL_MODE_ENV, DEFAULT_DEVICE_LABEL_MODE)
+        if label_mode not in DEVICE_LABEL_MODES:
+            raise ValueError(
+                f"{DEVICE_LABEL_MODE_ENV} must be {', '.join(DEVICE_LABEL_MODES[:-1])}, "
+                f"or {DEVICE_LABEL_MODES[-1]}"
+            )
+        raw_age = env.get(DEVICE_LABEL_MAX_AGE_SECONDS_ENV, DEFAULT_DEVICE_LABEL_MAX_AGE_SECONDS)
         try:
             label_age = int(raw_age) if re.fullmatch(r"[0-9]+", raw_age) else 0
         except ValueError:
             label_age = 0
         if label_age < 1:
-            raise ValueError("TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS must be a positive integer")
+            raise ValueError(f"{DEVICE_LABEL_MAX_AGE_SECONDS_ENV} must be a positive integer")
         return cls(enabled, time.fromisoformat(start), override, ext_pan_id, label_mode, label_age)
 
     @property
