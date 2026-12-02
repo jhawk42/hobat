@@ -35,7 +35,7 @@ review API and retained names and addresses on a trusted network.
 
 To enable the nightly scheduler set `scheduler_enabled: true` in the
 add-on Configuration tab. Set `ext_pan_id` to the intended Thread network.
-Optionally set `scheduler_start_time` (strict `HH:MM`, default `04:20`) and
+Optionally set `scheduler_start_time` (strict `HH:MM`, default `04:25`) and
 `scheduler_keep_days` (positive integer, default `10`). Restart the add-on
 after changes. The scheduler uses the add-on process timezone; check the
 offset and next local/UTC start in `td_cli system scheduler status --server-url URL`

@@ -26,7 +26,7 @@ ENABLED_ENV = "TD_SCHEDULER_ENABLED"
 @dataclass(frozen=True)
 class SchedulerSettings:
     enabled: bool = False
-    start_time: time = time(4, 20)
+    start_time: time = time(4, 25)
     retention_override: int | None = None
     ext_pan_id: str | None = None
     device_label_mode: str = "off"
@@ -34,7 +34,7 @@ class SchedulerSettings:
 
     @classmethod
     def from_env(cls, enabled: bool, env: Mapping[str, str]) -> "SchedulerSettings":
-        start = env.get("TD_SCHEDULER_START_TIME", "04:20")
+        start = env.get("TD_SCHEDULER_START_TIME", "04:25")
         if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", start):
             raise ValueError("TD_SCHEDULER_START_TIME must use 24-hour HH:MM")
         raw_days = env.get("TD_SCHEDULER_KEEP_DAYS")

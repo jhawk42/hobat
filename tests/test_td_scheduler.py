@@ -58,8 +58,9 @@ def test_calendar_handles_leap_day_year_rollover_and_monthly_slot():
         sundays = [day for day in days if day.weekday() == 6]
         assert [day for day in days if is_second_sunday(day)] == sundays[1:2]
     for now, expected in [
-        (datetime(2024, 2, 28, 4, 20, tzinfo=UTC), datetime(2024, 2, 29, 4, 20, tzinfo=UTC)),
-        (datetime(2024, 12, 31, 5, tzinfo=UTC), datetime(2025, 1, 1, 4, 20, tzinfo=UTC)),
+        (datetime(2024, 2, 28, 4, 20, tzinfo=UTC), datetime(2024, 2, 28, 4, 25, tzinfo=UTC)),
+        (datetime(2024, 2, 28, 4, 25, tzinfo=UTC), datetime(2024, 2, 29, 4, 25, tzinfo=UTC)),
+        (datetime(2024, 12, 31, 5, tzinfo=UTC), datetime(2025, 1, 1, 4, 25, tzinfo=UTC)),
     ]:
         assert next_slot(now, ENABLED.start_time, zone=UTC) == expected
 

@@ -309,7 +309,7 @@ Set these variables for `td_webserver` directly or in the Compose service's
 | Variable | Meaning |
 |---|---|
 | `TD_SCHEDULER_ENABLED` | Off by default; set `1` to enable. |
-| `TD_SCHEDULER_START_TIME` | Local 24-hour `HH:MM`; defaults to `04:20`. |
+| `TD_SCHEDULER_START_TIME` | Local 24-hour `HH:MM`; defaults to `04:25`. |
 | `TD_SCHEDULER_KEEP_DAYS` | Optional positive override for nightly and System purge; otherwise 10. |
 | `TD_SCHEDULER_DEVICE_LABEL_MODE` | `off` (default), `report` (preview only), or `apply` (write eligible changes). Runs before `merge-dataset` and uses only cached evidence. |
 | `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` | Maximum cache evidence age for label maintenance, 86400 by default. Also applies to quick runs and retained snapshots. |
