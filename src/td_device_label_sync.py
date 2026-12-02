@@ -39,6 +39,18 @@ class SyncEvidenceError(ValueError):
     """The reviewed preview or its evidence cannot safely be applied."""
 
 
+_CACHE_EXPLANATIONS = {
+    "already-matching": "The stored EUI matches qualified cache evidence for this address; no change is needed.",
+    "fill-eui": "Qualified cache evidence can fill the missing EUI for this address.",
+    "no-eui": "No stored EUI or qualified EUI observation is available for this address.",
+    "no-qualified-observation": "The map has an EUI, but no qualified cache observation confirms it for this address.",
+    "unverified-observation": "An EUI was observed, but the evidence does not qualify it for a map update.",
+    "unproven-succession": "The same EUI is associated with multiple addresses; the evidence does not prove an address change.",
+    "same-capture-eui-collision": "The same EUI was observed at multiple addresses in the REST capture.",
+    "different-observed-eui": "Conflicting EUI values are associated with this address.",
+}
+
+
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -520,7 +532,7 @@ def _preview(data_dir, *, source, network_id, max_evidence_age, keep, now, captu
         stored = _record_eui(row)
         seen = observations.get(address, set())
         eui = stored or (next(iter(seen)) if len(seen) == 1 else None)
-        state, reason = "ineligible", "no-eui" if not eui else "unproven-succession"
+        state, reason = "ineligible", "no-eui" if not eui else "no-qualified-observation"
         unqualified = disagreements.get(address, set()) | roster_euis.get(address, set())
         if eui is None and unqualified:
             reason = "unverified-observation"
@@ -535,8 +547,11 @@ def _preview(data_dir, *, source, network_id, max_evidence_age, keep, now, captu
             state, reason = "ineligible", "unproven-succession"
         elif not stored and eui and eui in seen:
             state, reason = "fill-eui", None
+        elif stored and stored in seen:
+            state, reason = "already-matching", None
         candidates.append({
             "id": _candidate_id(address, eui), "state": state, "reason": reason,
+            "explanation": _CACHE_EXPLANATIONS[reason or state],
             "extAddress": address, "eui": eui,
             "evidenceSources": [
                 name for name, source_rows in (

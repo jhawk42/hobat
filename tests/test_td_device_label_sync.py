@@ -232,7 +232,34 @@ def test_unbound_stale_or_future_capture_never_fills(tmp_path, changes):
 def test_same_capture_collision_is_conflict_not_succession(tmp_path):
     _write_map(tmp_path, [{"extAddress": ADDR, "deviceLabel": "A", "eui": EUI}])
     _outcome(tmp_path, [(ADDR, EUI), (OTHER, EUI)])
-    assert _sync(tmp_path)["candidates"][0]["state"] == "conflict"
+    candidate = _sync(tmp_path)["candidates"][0]
+    assert (candidate["state"], candidate["reason"]) == ("conflict", "same-capture-eui-collision")
+    assert "multiple addresses" in candidate["explanation"]
+
+
+def test_stored_eui_matching_qualified_observation_is_up_to_date(tmp_path):
+    path = _write_map(tmp_path, [{"extAddress": ADDR, "deviceLabel": "A", "eui": EUI}])
+    _outcome(tmp_path, [(ADDR, EUI)])
+    original = path.read_bytes()
+    preview = _sync(tmp_path)
+    candidate, = preview["candidates"]
+    assert (candidate["state"], candidate["reason"]) == ("already-matching", None)
+    assert "no change is needed" in candidate["explanation"]
+    assert candidate["evidenceSources"] == [OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME]
+    reviewed = _save_preview(tmp_path, preview)
+    with pytest.raises(SyncEvidenceError, match="unknown or ineligible"):
+        _sync(tmp_path, apply=True, from_preview=reviewed, select=[candidate["id"]])
+    assert _sync(tmp_path, apply=True, from_preview=reviewed, all_eligible=True)["applied"] == []
+    assert path.read_bytes() == original
+    assert not path.with_name(path.name + ".bak").exists()
+
+
+def test_stored_eui_without_qualified_observation_is_not_up_to_date(tmp_path):
+    _write_map(tmp_path, [{"extAddress": ADDR, "deviceLabel": "A", "eui": EUI}])
+    _outcome(tmp_path, [(ADDR, EUI)], clearedDiagnostics=False)
+    candidate, = _sync(tmp_path)["candidates"]
+    assert (candidate["state"], candidate["reason"]) == ("ineligible", "no-qualified-observation")
+    assert "no qualified cache observation" in candidate["explanation"]
 
 
 @pytest.mark.parametrize(("item_created", "result_created"), [
@@ -295,6 +322,7 @@ def test_missing_old_observation_and_touched_file_never_prove_succession(tmp_pat
     os.utime(outcome, None)
     preview = _sync(tmp_path)
     assert preview["candidates"][0]["reason"] == "unproven-succession"
+    assert "multiple addresses" in preview["candidates"][0]["explanation"]
     before = path.read_bytes()
     _sync(tmp_path, apply=True, from_preview=_save_preview(tmp_path, preview),
           all_eligible=True)
@@ -374,6 +402,11 @@ def test_health_roster_is_unverified_and_does_not_authorize_apply(tmp_path, monk
     result = _sync(tmp_path, source="health-roster", apply=True,
                    from_preview=_save_preview(tmp_path, preview), all_eligible=True)
     assert result["applied"] == []
+
+    _write_map(tmp_path, [{"extAddress": ADDR, "deviceLabel": "A", "eui": EUI}])
+    candidate, = _sync(tmp_path, source="health-roster")["candidates"]
+    assert (candidate["state"], candidate["reason"]) == ("ineligible", "no-qualified-observation")
+    assert candidate["unverifiedEuis"] == [EUI]
 
 
 def test_cache_source_disagreement_blocks_otherwise_eligible_fill(tmp_path):

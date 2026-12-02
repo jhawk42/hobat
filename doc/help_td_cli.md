@@ -797,6 +797,15 @@ Direct REST results must match their diagnostic item's creation time and fall
 within the recorded collection interval.
 Return, duplicate merge, and `--keep` are not enabled.
 
+Each default cache preview candidate includes an `explanation` alongside its
+`state` and `reason`. `already-matching` means qualified cache evidence
+matches the stored EUI at that address; it needs no write. A stored EUI
+without a qualifying observation is `ineligible` with reason
+`no-qualified-observation`. `unproven-succession` means the same EUI is
+associated with multiple addresses, not that an address move has been proven.
+Conflicting values are reported separately. Roster projections are not
+qualified cache observations.
+
 ```bash
 PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
   --sync-eui --network extpan:0011223344556677 > label-sync-preview.json
@@ -809,6 +818,8 @@ PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
 
 Repeat the same source and evidence age options on apply. Changes
 to the map, evidence, or candidate decisions invalidate the preview.
+Previews generated before the status and explanation changes must be
+regenerated before apply.
 
 To preview a label move, supply retained `--before-capture` and
 `--after-capture` directories. They must include `run.meta`, the diagnostic
