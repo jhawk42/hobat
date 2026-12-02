@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timezone
 import json
 import logging
@@ -6,10 +7,15 @@ import logging
 import pytest
 
 import td_scheduler_workflow
-from td_const import OTBR_RESTAPI_DATASET_ACTIVE_FILENAME
+from td_const import (
+    EXTADDR_DEVICE_LABEL_MAP_FILENAME, MERGED_TOPOLOGY_ALL_FILENAME, OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
+    OTBR_RESTAPI_DATASET_ACTIVE_FILENAME,
+)
+from td_device_label_sync import _digest
 from td_logging import format_event
 from td_network_identity import NetworkScope
 from td_scheduler import SchedulerSettings
+from td_scheduler_process import run_scheduler_cli
 from td_scheduler_workflow import RunnerResult, run_workflow
 from util_data import write_network_scope
 
@@ -125,6 +131,152 @@ class _Fake:
 
     def run(self, **overrides):
         return asyncio.run(run_workflow(**self.kwargs(**overrides)))
+
+
+@pytest.mark.parametrize("mode,quick", [("report", False), ("apply", True)])
+def test_label_step_runs_before_merge_and_reports_actual_cli_result(tmp_path, mode, quick):
+    async def exercise():
+        fake = _Fake(tmp_path)
+        path = tmp_path / EXTADDR_DEVICE_LABEL_MAP_FILENAME
+        initial = b"[]\n"
+        path.write_bytes(initial)
+        (tmp_path / OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME).write_text(json.dumps([
+            {"extAddress": "1111111111111111", "eui": "aaaaaaaaaaaaaaaa"},
+            {"extAddress": "2222222222222222", "eui": "bbbbbbbbbbbbbbbb", "deviceLabel": "Raw label"},
+        ]))
+        shared = asyncio.Lock()
+        calls = []
+
+        async def runner(args, *, timeout_s, run_cmd, on_line, **label_options):
+            calls.append(args[0])
+            if args[0] == "device-label":
+                assert shared.locked() == (mode == "apply")
+                assert set(label_options) == ({"lock_deadline", "commit_intent"} if mode == "apply" else set())
+                return await run_scheduler_cli(
+                    args, tmp_path, timeout_s=timeout_s, run_cmd=run_cmd,
+                    on_line=on_line, on_process_started=None, on_process_ended=None, **label_options,
+                )
+            if args[0] == "merge-dataset":
+                assert not shared.locked()
+                if mode == "apply":
+                    assert json.loads(path.read_bytes())[0]["deviceLabel"] == "found-1111111111111111"
+                    assert path.with_suffix(".json.bak").read_bytes() == initial
+                else:
+                    assert path.read_bytes() == initial
+                result = await run_scheduler_cli(
+                    args, tmp_path, timeout_s=timeout_s, run_cmd=run_cmd,
+                    on_line=on_line, on_process_started=None, on_process_ended=None,
+                )
+                merged = {row["extAddress"]: row for row in
+                          json.loads((tmp_path / MERGED_TOPOLOGY_ALL_FILENAME).read_bytes())}
+                assert merged["2222222222222222"]["deviceLabel"] == "Raw label"
+                if mode == "apply":
+                    assert merged["1111111111111111"]["deviceLabel"] == "found-1111111111111111"
+                else:
+                    assert merged["1111111111111111"].get("deviceLabel") != "found-1111111111111111"
+                return result
+            return await fake.runner(args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=on_line)
+
+        job = await run_workflow(**fake.kwargs(
+            settings=replace(_SETTINGS, device_label_mode=mode, device_label_max_age=60),
+            quick=quick, label_lock=shared, runner=runner,
+        ))
+        assert calls[calls.index("merge-dataset") - 1] == "device-label"
+        assert job["status"] == "done"
+        step = job["steps"]["device-label:maintain"]["device_label"]
+        assert step["commitState"] == ("committed" if mode == "apply" else "not-committed")
+        assert step["result"]["counts"]["insert"] == 2
+        assert step["result"]["sources"][0]["freshness"]["file-mtime"]["count"] == 2
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("replacement,expected", [
+    (None, "not-committed"), ("target", "committed"), ("later", "commit-unknown"),
+])
+def test_label_interruption_and_missing_output_reconcile_under_source_lock(tmp_path, replacement, expected):
+    async def exercise():
+        fake = _Fake(tmp_path)
+        path = tmp_path / EXTADDR_DEVICE_LABEL_MAP_FILENAME
+        path.write_bytes(b"[]")
+        shared = asyncio.Lock()
+
+        async def runner(args, *, timeout_s, run_cmd, on_line, **options):
+            if args[0] == "device-label":
+                assert shared.locked()
+                options["commit_intent"].write_text(json.dumps({
+                    "base": _digest(b"[]"), "target": _digest(b"target"),
+                }))
+                if replacement:
+                    path.write_text(replacement)
+                on_line("stdout", "not-json")
+                return RunnerResult(0)
+            return await fake.runner(args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=on_line)
+
+        job = await run_workflow(**fake.kwargs(settings=replace(_SETTINGS, device_label_mode="apply"),
+                                              runner=runner, label_lock=shared))
+        step = job["steps"]["device-label:maintain"]
+        assert step["reason"] == "invalid-label-result" and step["device_label"]["commitState"] == expected
+        assert job["status"] == "error" and job["steps"]["merge-dataset"]["status"] == "completed"
+        assert not shared.locked()
+    asyncio.run(exercise())
+
+
+def test_label_step_source_lock_timeout_does_not_run_child(tmp_path, monkeypatch):
+    async def exercise():
+        fake = _Fake(tmp_path)
+        lock = asyncio.Lock()
+        monkeypatch.setattr(td_scheduler_workflow, "_LABEL_LOCK_BUDGET", 0.001)
+        async with lock:
+            job = await run_workflow(**fake.kwargs(settings=replace(_SETTINGS, device_label_mode="apply"),
+                                                  label_lock=lock))
+        step = job["steps"]["device-label:maintain"]
+        assert step["reason"] == "source-lock-timeout"
+        assert step["device_label"]["commitState"] == "not-committed"
+        assert not any(args[0] == "device-label" for args in fake.argv)
+        assert job["steps"]["merge-dataset"]["status"] == "completed"
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("replace_map", [False, True])
+def test_cancelled_label_step_preserves_verified_commit_state(tmp_path, replace_map):
+    async def exercise():
+        fake = _Fake(tmp_path)
+        path = tmp_path / EXTADDR_DEVICE_LABEL_MAP_FILENAME
+        path.write_bytes(b"[]")
+        backup = path.with_suffix(".json.bak")
+        lock = asyncio.Lock()
+        entered = asyncio.Event()
+
+        async def runner(args, *, timeout_s, run_cmd, on_line, **options):
+            if args[0] != "device-label":
+                return await fake.runner(args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=on_line)
+            assert lock.locked()
+            options["commit_intent"].write_text(json.dumps({
+                "base": _digest(b"[]"), "target": _digest(b"target"),
+            }))
+            backup.write_bytes(b"[]")
+            if replace_map:
+                path.write_bytes(b"target")
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                assert lock.locked(), "source lock must span child cleanup"
+
+        workflow = asyncio.create_task(run_workflow(**fake.kwargs(
+            settings=replace(_SETTINGS, device_label_mode="apply"), label_lock=lock, runner=runner,
+        )))
+        await entered.wait()
+        workflow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await workflow
+        final = fake.progress[-1]
+        assert final["status"] == "cancelled" and not lock.locked()
+        assert backup.read_bytes() == b"[]"
+        assert final["steps"]["device-label:maintain"]["device_label"]["commitState"] == (
+            "committed" if replace_map else "not-committed"
+        )
+    asyncio.run(exercise())
 
 
 def _reconcile(records, summary, fake):

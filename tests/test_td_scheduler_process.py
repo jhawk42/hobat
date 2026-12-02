@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 import sys
+from time import monotonic
 
 import pytest
 
@@ -18,6 +19,8 @@ def _run(*, args=("health", "purge", "--apply", "--json"), timeout_s=5, **callba
         on_line=callbacks.get("on_line"),
         on_process_started=callbacks.get("on_process_started"),
         on_process_ended=callbacks.get("on_process_ended"),
+        lock_deadline=callbacks.get("lock_deadline"),
+        commit_intent=callbacks.get("commit_intent"),
     )
 
 
@@ -47,6 +50,38 @@ class _Process:
     def kill(self):
         self.signals.append("kill")
         self.finish(-9)
+
+
+@pytest.mark.parametrize("acquire", [False, True])
+def test_label_process_has_separate_lock_and_execution_deadlines(monkeypatch, tmp_path, acquire):
+    async def exercise():
+        process = _Process()
+        intent = tmp_path / "intent.json"
+        deadline = monotonic() + (0.5 if acquire else 0.03)
+
+        async def spawn(*_argv, **kwargs):
+            assert kwargs["env"][scheduler_process.LOCK_DEADLINE_ENV] == str(deadline)
+            assert kwargs["env"][scheduler_process.COMMIT_INTENT_ENV] == str(intent)
+            return process
+
+        def terminate(active, *, force):
+            assert active is process and not force
+            process.finish(-15)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(scheduler_process, "_signal", terminate)
+        task = asyncio.create_task(_run(args=("device-label", "--maintain", "--auto-apply"),
+                                        timeout_s=0.03, lock_deadline=deadline, commit_intent=intent))
+        await process.waiting.wait()
+        if acquire:
+            await asyncio.sleep(0.06)
+            assert not task.done(), "execution timeout must not run while awaiting the file lock"
+            process.stderr.feed_data((scheduler_process.LOCK_ACQUIRED + "\n").encode())
+        result = await asyncio.wait_for(task, 2)
+        assert result.timed_out
+        assert result.error == (None if acquire else "map-lock-timeout")
+        assert process.returncode == -15
+    asyncio.run(exercise())
 
 
 def test_streams_before_exit_and_keeps_structured_evidence_outside_tail(monkeypatch):

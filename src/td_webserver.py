@@ -132,6 +132,9 @@ from device_label import (
     read_device_label,
     validate_device_label_comment,
 )
+from td_device_label_maintenance import (
+    SAVE_LABEL_LIMIT, SAVE_LABEL_RESULT_LIMIT, _json as _label_json, validate_save_request,
+)
 
 TD_WEB_HOST_ADDR = ""
 TD_WEB_HOST_PORT = 9165
@@ -968,6 +971,7 @@ async def run_td_cli(
     on_process_started: "Callable[[asyncio.subprocess.Process], None] | None" = None,
     on_process_ended: "Callable[[], None] | None" = None,
     on_stdout: "Callable[[bytes], None] | None" = None,
+    input_data: bytes | None = None,
 ) -> int:
     """Invoke td_cli.py as a subprocess and return its exit code.
 
@@ -987,6 +991,7 @@ async def run_td_cli(
         str(td_cli_path),
         "--datadir", str(data_dir),  # must precede action_args so td_cli.py's
         *action_args,                # top-level parser captures it before subcommand delegation
+        **({"stdin": asyncio.subprocess.PIPE} if input_data is not None else {}),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=os.name == "posix",
@@ -995,12 +1000,13 @@ async def run_td_cli(
         on_process_started(process)
     _t0 = time.monotonic()
     try:
+        communication = process.communicate(input_data) if input_data is not None else process.communicate()
         if timeout_s is not None:
             stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=timeout_s
+                communication, timeout=timeout_s
             )
         else:
-            stdout, stderr = await process.communicate()
+            stdout, stderr = await communication
     except asyncio.CancelledError:
         logging.info(
             "Subprocess cancelled; terminating process (args: %s)",
@@ -1617,12 +1623,13 @@ def _start_workflow(
         from td_scheduler_process import run_scheduler_cli
         from td_scheduler_workflow import run_workflow
 
-        async def runner(args, *, timeout_s, run_cmd, on_line):
+        async def runner(args, *, timeout_s, run_cmd, on_line, **label_options):
             return await run_scheduler_cli(
                 args, scheduler.data_dir, timeout_s=timeout_s, run_cmd=run_cmd,
                 on_line=on_line,
                 on_process_started=lambda process: _set_job_runtime_process(jid, process),
                 on_process_ended=lambda: _set_job_runtime_process(jid, None),
+                **label_options,
             )
 
         def progress(update: dict[str, object]) -> None:
@@ -1643,6 +1650,8 @@ def _start_workflow(
                 slot=slot, quick=quick, runner=runner, progress=progress,
                 locks=[_get_source_lock(key) for key in (("health",) if maintenance else _NIGHTLY_LOCKS)],
                 clock=scheduler.clock, maintenance_repack=maintenance_repack,
+                label_lock=(_get_source_lock("merge-extaddr")
+                            if not maintenance and scheduler.settings.device_label_mode == "apply" else None),
             )
             terminal = JOB_STATUS_DONE if job.result.get("status") == "done" else JOB_STATUS_ERROR
             if terminal == JOB_STATUS_ERROR:
@@ -1789,11 +1798,11 @@ def _validate_device_extaddr(raw_extaddr: object) -> str:
 
 
 def _read_device_label_for_api(data_dir: Path, extaddr: str,
-                               observed_eui: str | None = None) -> dict[str, str]:
+                               observed_eui: str | None = None, *, resolution=False) -> dict:
     """Read one label and translate map failures into HTTP responses."""
     map_path = data_file_path(EXTADDR_DEVICE_LABEL_MAP_FILENAME, data_dir)
     try:
-        return read_device_label(map_path, extaddr, observed_eui=observed_eui)
+        return read_device_label(map_path, extaddr, observed_eui=observed_eui, resolution=resolution)
     except (FileNotFoundError, ExtaddrNotFoundError) as exc:
         raise aiohttp.web.HTTPNotFound(reason="device label not found") from exc
     except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
@@ -1803,7 +1812,7 @@ def _read_device_label_for_api(data_dir: Path, extaddr: str,
         ) from exc
 
 
-def _device_json_response(payload: dict[str, str], *, status: int = 200) -> aiohttp.web.Response:
+def _device_json_response(payload: dict, *, status: int = 200) -> aiohttp.web.Response:
     return aiohttp.web.json_response(
         payload,
         status=status,
@@ -1819,7 +1828,9 @@ async def handle_device_get_api(request: aiohttp.web.Request) -> aiohttp.web.Res
         eui = normalize_valid_eui(request.query["eui"]) if "eui" in request.query else None
     except ValueError as exc:
         raise aiohttp.web.HTTPBadRequest(reason=str(exc)) from exc
-    return _device_json_response(_read_device_label_for_api(data_dir, extaddr, eui))
+    return _device_json_response(
+        _read_device_label_for_api(data_dir, extaddr, eui, resolution=request.query.get("resolution") == "1")
+    )
 
 
 async def handle_device_patch_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
@@ -1899,6 +1910,91 @@ async def handle_device_patch_api(request: aiohttp.web.Request) -> aiohttp.web.R
             reason="updated device label result was invalid"
         ) from exc
     return _device_json_response(result, status=201 if operation == "inserted" else 200)
+
+
+async def handle_device_label_save_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
+    extaddr = _validate_device_extaddr(request.match_info.get("extAddress"))
+    try:
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(SAVE_LABEL_LIMIT + 1):
+            body.extend(chunk)
+            if len(body) > SAVE_LABEL_LIMIT:
+                raise ValueError("label save request exceeds the size limit")
+        if extaddr in ("0" * 16, "f" * 16):
+            raise ValueError("extAddress must not be a placeholder")
+        payload = validate_save_request(_label_json(body))
+        input_data = json.dumps(payload, ensure_ascii=False).encode()
+    except (ValueError, RecursionError) as exc:
+        return _device_json_response({"error": str(exc), "commitState": "not-committed"}, status=400)
+
+    def failed(message, status, state="commit-unknown"):
+        return _device_json_response({"error": message, "commitState": state}, status=status)
+
+    lock = _get_source_lock("merge-extaddr")
+    try:
+        async with asyncio.timeout(5):
+            await lock.acquire()
+    except TimeoutError:
+        return failed("Device label map is busy.", 503, "not-committed")
+    output: list[bytes] = []
+    try:
+        code = await run_td_cli(
+            ["device-label", "--save-label", extaddr, "--json"],
+            request.app[TD_DATA_DIR_APP_KEY], timeout_s=30, on_stdout=output.append,
+            input_data=input_data,
+        )
+    except TimeoutError:
+        return failed("Device label save timed out; reload before retrying.", 502)
+    except OSError as exc:
+        logging.error("Unable to invoke device-label save: %s", exc)
+        return failed("Device label save could not be confirmed; reload before retrying.", 502)
+    finally:
+        lock.release()
+
+    try:
+        raw = b"".join(output)
+        if len(raw) > SAVE_LABEL_RESULT_LIMIT + 1:
+            raise ValueError("label save result exceeds the size limit")
+        result = _label_json(raw)
+        if (not isinstance(result, dict) or type(result.get("schemaVersion")) is not int
+                or result.get("schemaVersion") != 1 or result.get("operation") != "save-label"
+                or result.get("mode") != "manual" or result.get("extAddress") != extaddr):
+            raise ValueError("unknown label save result")
+        status, commit = result.get("status"), result.get("commitState")
+        if code == 0 and status in ("inserted", "applied", "unchanged"):
+            record = result.get("record")
+            if (not isinstance(record, dict) or record.get("deviceLabel") != payload["deviceLabel"]
+                    or not isinstance(record.get("previousExtAddresses"), list)
+                    or normalize_valid_extaddr(record.get("extAddress")) != record["extAddress"]
+                    or commit != ("not-committed" if status == "unchanged" else "committed")):
+                raise ValueError("invalid saved record")
+            return _device_json_response(result, status=201 if status == "inserted" else 200)
+        if code == 5 and status in ("conflict", "confirmation-required") and commit == "not-committed":
+            proposals = result.get("proposals", [])
+            if not isinstance(proposals, list) or not isinstance(result.get("reason"), str):
+                raise ValueError("invalid label proposal")
+            for proposal in proposals:
+                if not isinstance(proposal, dict):
+                    raise ValueError("invalid label proposal")
+                validate_save_request({"deviceLabel": payload["deviceLabel"], "confirmation": {
+                    "action": proposal.get("action"), "revision": proposal.get("revision"),
+                }})
+                normalize_valid_extaddr(proposal.get("ownerExtAddress"))
+                normalize_valid_device_label(proposal.get("ownerLabel"))
+            if status == "confirmation-required" and not proposals:
+                raise ValueError("missing label proposal")
+            return _device_json_response(result, status=409)
+        if status == "error" and commit == "not-committed":
+            if code == 3:
+                return failed("Device label map is busy.", 503, commit)
+            if code == 2:
+                return failed("Device label save request rejected.", 400, commit)
+            if code == 4:
+                return failed("Device label map write failed.", 502, commit)
+        raise ValueError(f"invalid label save status for exit {code}")
+    except (ValueError, RecursionError) as exc:
+        logging.error("Invalid ownership-aware label save result: %s", exc)
+        return failed("Label save result was invalid; reload before retrying.", 500)
 
 
 def _health_json_response(payload: object, *, status: int = 200) -> aiohttp.web.Response:
@@ -3385,6 +3481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     app.router.add_get("/api/device/{extAddress}", handle_device_get_api)
     app.router.add_patch("/api/device/{extAddress}", handle_device_patch_api)
+    app.router.add_post("/api/device/{extAddress}/label-save", handle_device_label_save_api)
     app.router.add_get("/api/health/summary", handle_health_summary_api)
     app.router.add_get("/api/health/findings", handle_health_findings_api)
     app.router.add_get("/api/health/devices/{device_id}", handle_health_device_api)

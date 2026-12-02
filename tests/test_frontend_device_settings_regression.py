@@ -63,19 +63,27 @@ assert.deepEqual(enrichRows([
   { extAddress: "1212121212121212", attributes: { eui: A.attributes.eui } },
   { extAddress: "1313131313131313", eui: "fedcba9876543210" },
 ]).map((row) => row.deviceLabel), ["Saved B", "Saved B", "Saved A", undefined]);
-function harness() {
+function harness({ refreshFails = false } = {}) {
   const elements = new Map(), reads = [];
+  const reloads = [];
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
       value: "", textContent: "", disabled: false, hidden: false,
-      classList: { toggle() {} },
+      classList: { toggle() {} }, children: [],
+      replaceChildren() { this.children = []; },
+      append(...children) { this.children.push(...children); },
+      querySelectorAll() { return []; },
+      addEventListener() {},
     });
     return elements.get(id);
   };
   const context = vm.createContext({
     getColumnValue, toText, canonicalizeExtAddress, canonicalLabelEui,
-    document: { getElementById: element },
-    setStaticDeviceLabel() {},
+    document: { getElementById: element, createElement: element, createDocumentFragment: () => element("fragment") },
+    loadStaticLabelMap: async (options) => {
+      reloads.push(options);
+      if (refreshFails) throw new Error("map unavailable");
+    },
     renderCurrentView() {},
     trackedFetch: async (_url, options) => {
       const body = deferred();
@@ -103,7 +111,7 @@ function harness() {
     controls: ["device-label", "btn-device-settings-save", "btn-device-settings-cancel"]
       .map((id) => element(id).disabled),
   });
-  return { ...context.api, reads, element, snapshot };
+  return { ...context.api, reads, element, snapshot, reloads };
 }
 {
   const h = harness();
@@ -168,34 +176,60 @@ for (const outcome of ["success", "missing", "parse-error"]) {
   assert.equal(h.element("device-settings-status").textContent,
     outcome === "parse-error" ? "Invalid JSON" : "");
 }
-for (const [device, stale] of [[A, false], [B, false], [A, true]]) {
+for (const [device, stale] of [[A, false], [B, false], [{ ...B, eui: "ffffffffffffffff" }, false], [A, true]]) {
   const h = harness();
   h.select(device);
   h.element("device-label").value = "Edited";
   const saving = h.save();
   await flush();
   const { options, body } = h.reads[0];
-  assert.equal(options.method, "PATCH");
+  assert.equal(options.method, "POST");
   assert.deepEqual(JSON.parse(options.body), device === A
     ? { deviceLabel: "Edited", observedEui: "0123456789abcdef" }
     : { deviceLabel: "Edited" });
   if (stale) h.select(B);
   const before = h.snapshot();
-  body.resolve({
-    deviceLabel: "Edited",
-    ...(device === A ? {
-      euiOutcome: "skipped-owned-by",
-      euiOwner: { deviceLabel: "Router", extAddress: "cccccccccccccccc" },
-    } : {}),
-  });
+  body.resolve({ record: { deviceLabel: "Edited", extAddress: device.extAddress } });
   await saving;
+  assert.equal(h.reloads.length, 1);
+  assert.equal(h.reloads[0].cacheOnly, true);
   if (stale) assert.equal(h.snapshot(), before);
   else {
     assert.equal(h.element("device-label").value, "Edited");
     const status = h.element("device-settings-status").textContent;
     assert.ok(status.startsWith("Device label saved."));
-    assert.equal(status.includes("Router (cccccccccccccccc)"), device === A);
   }
+}
+{
+  const h = harness({ refreshFails: true });
+  h.select(A);
+  const loading = h.load();
+  await flush();
+  h.reads[0].body.resolve({ deviceLabel: "Saved A", extAddress: A.extAddress });
+  await loading;
+  assert.equal(h.element("btn-device-settings-save").disabled, false, "unchanged label can fill an EUI");
+  const saving = h.save();
+  await flush();
+  h.reads[1].body.resolve({ record: { deviceLabel: "Saved A", extAddress: A.extAddress, eui: A.attributes.eui } });
+  await saving;
+  assert.equal(h.element("device-settings-status").textContent, "Saved, refresh failed: map unavailable");
+}
+{
+  const h = harness();
+  h.select(A);
+  h.element("device-label").value = "Edit";
+  const saving = h.save();
+  await flush();
+  h.reads[0].status = 409;
+  h.reads[0].body.resolve({ reason: "observed-eui-owned-by-another-primary", proposals: [{
+    action: "move", revision: "x", ownerLabel: "Old owner", ownerExtAddress: B.extAddress,
+  }] });
+  await saving;
+  assert.equal(h.state.proposalPending, true);
+  assert.equal(h.element("btn-device-settings-save").disabled, true);
+  assert.equal(h.reloads.length, 0);
+  h.select(B);
+  assert.equal(h.state.proposalPending, false);
 }
 """],
         cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=False,
@@ -280,14 +314,14 @@ def test_static_label_cache_can_override_stale_raw_labels() -> None:
     assert "return { ...node, deviceLabel: label, device_label: label };" in enrichment
 
 
-def test_settings_uses_authoritative_get_and_exact_patch_body() -> None:
+def test_settings_uses_authoritative_get_and_ownership_aware_save() -> None:
     ui_text = _read_text(UI_JS)
 
     assert "async function loadSelectedDeviceLabel()" in ui_text
     assert "if (response.status === 404)" in ui_text
-    assert "async function saveSelectedDeviceLabel()" in ui_text
-    assert 'method: "PATCH"' in ui_text
-    assert "setStaticDeviceLabel(extAddress, savedLabel, payload.eui);" in ui_text
+    assert "async function saveSelectedDeviceLabel(confirmation = null)" in ui_text
+    assert '/label-save`' in ui_text
+    assert "await loadStaticLabelMap({ cacheOnly: true });" in ui_text
     assert "renderCurrentView();" in ui_text
     assert 'response.status === 201 ? "Device label added." : "Device label saved."' in ui_text
 
@@ -295,8 +329,8 @@ def test_settings_uses_authoritative_get_and_exact_patch_body() -> None:
 def test_settings_guards_stale_responses_and_supports_cancel() -> None:
     ui_text = _read_text(UI_JS)
 
-    assert "requestVersion !== deviceSettingsState.requestVersion" in ui_text
-    assert "extAddress !== deviceSettingsState.projection?.extAddress" in ui_text
+    assert "requestVersion === deviceSettingsState.requestVersion" in ui_text
+    assert "extAddress === deviceSettingsState.projection?.extAddress" in ui_text
     assert "inputEl.value = deviceSettingsState.loadedLabel;" in ui_text
     assert 'event.key === "Escape"' in ui_text
     assert 'event.key === "Enter"' in ui_text

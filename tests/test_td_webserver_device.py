@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp.web
 import td_webserver
 from device_label import upsert_device_label
+from td_const import OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME
+from td_device_label_maintenance import maintain
 
 
 class DeviceApiTests(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +35,73 @@ class DeviceApiTests(unittest.IsolatedAsyncioTestCase):
     def _write_map(self, payload: object) -> None:
         path = self.data_dir / "td-static-extaddr-device-label.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
+
+    async def _save(self, address, payload):
+        request = self._request(address)
+
+        async def chunks(_size):
+            yield json.dumps(payload).encode()
+
+        request.content.iter_chunked = chunks
+        response = await td_webserver.handle_device_label_save_api(request)
+        return response.status, json.loads(response.text)
+
+    async def test_save_label_insert_fill_and_get_resolution_without_changing_legacy_get(self):
+        address = "1111111111111111"
+        status, result = await self._save(address, {"deviceLabel": "Office"})
+        self.assertEqual(status, 201)
+        self.assertNotIn("eui", result["record"])
+        status, result = await self._save(address, {"deviceLabel": "Office", "observedEui": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["record"]["eui"], "aaaaaaaaaaaaaaaa")
+        status, result = await self._save(address, {"deviceLabel": "New Office"})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["record"]["eui"], "aaaaaaaaaaaaaaaa")
+        request = self._request(address)
+        request.query = {"resolution": "1"}
+        resolution = await td_webserver.handle_device_get_api(request)
+        self.assertEqual(json.loads(resolution.text)["resolution"], "primary")
+        legacy = await td_webserver.handle_device_get_api(self._request(address))
+        self.assertNotIn("resolution", json.loads(legacy.text))
+
+    async def test_save_label_return_validates_revision_and_exact_draft(self):
+        primary, historical = "1111111111111111", "2222222222222222"
+        self._write_map([{"extAddress": primary, "deviceLabel": "Office", "eui": "aaaaaaaaaaaaaaaa",
+                          "previousExtAddresses": [historical]}])
+        request = {"deviceLabel": "Back", "observedEui": "aaaaaaaaaaaaaaaa"}
+        status, proposal = await self._save(historical, request)
+        self.assertEqual(status, 409)
+        returning = next(entry for entry in proposal["proposals"] if entry["action"] == "return")
+        token = {key: returning[key] for key in ("action", "revision")}
+        status, result = await self._save(historical, {**request, "deviceLabel": "Changed", "confirmation": token})
+        self.assertEqual((status, result["reason"]), (409, "stale-confirmation"))
+        (self.data_dir / OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME).write_text(json.dumps([
+            {"extAddress": "3333333333333333", "eui": "bbbbbbbbbbbbbbbb"},
+        ]))
+        automatic = maintain(self.data_dir, network="extpan:1234567890abcdef", auto_apply=True, summary=True)
+        self.assertEqual(automatic["commitState"], "committed")
+        status, result = await self._save(historical, {**request, "confirmation": token})
+        self.assertEqual((status, result["reason"]), (409, "stale-confirmation"))
+        _, proposal = await self._save(historical, request)
+        returning = next(entry for entry in proposal["proposals"] if entry["action"] == "return")
+        token = {key: returning[key] for key in ("action", "revision")}
+        status, result = await self._save(historical, {**request, "confirmation": token})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["record"]["extAddress"], historical)
+        self.assertEqual(result["record"]["previousExtAddresses"], [primary])
+
+    async def test_label_only_confirmation_preserves_the_existing_eui(self):
+        address = "1111111111111111"
+        self._write_map([{"extAddress": address, "deviceLabel": "Office", "eui": "aaaaaaaaaaaaaaaa"}])
+        request = {"deviceLabel": "New", "observedEui": "bbbbbbbbbbbbbbbb"}
+        status, proposal = await self._save(address, request)
+        self.assertEqual(status, 409)
+        action, = proposal["proposals"]
+        self.assertEqual(action["action"], "label-only")
+        token = {key: action[key] for key in ("action", "revision")}
+        status, result = await self._save(address, {**request, "confirmation": token})
+        self.assertEqual(status, 200)
+        self.assertEqual((result["record"]["deviceLabel"], result["record"]["eui"]), ("New", "aaaaaaaaaaaaaaaa"))
 
     async def test_get_returns_normalized_matching_label(self) -> None:
         self._write_map(

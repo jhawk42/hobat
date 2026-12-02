@@ -17,7 +17,6 @@ import {
   restoreLastKnownGoodDataset,
   loadStaticLabelMap,
   canonicalLabelEui,
-  setStaticDeviceLabel,
   enrichRows,
   enrichRawFiles,
   setForceFresh,
@@ -813,6 +812,19 @@ function renderWorkspaceJobs() {
       cellEl.textContent = value;
       rowEl.appendChild(cellEl);
     });
+    const labelStep = job.progress?.steps?.["device-label:maintain"];
+    if (labelStep?.device_label) {
+      const { commitState, result } = labelStep.device_label;
+      const summary = document.createElement("div");
+      const counts = Object.entries(result?.counts ?? {}).map(([action, count]) => `${action}: ${count}`);
+      summary.textContent = ["Device labels", labelStep.reason, commitState, result?.error, ...counts]
+        .filter(Boolean).join(" · ");
+      const reasons = (result?.sources ?? []).map(({ file, status, excluded }) => [
+        `${file}: ${status}`, ...Object.entries(excluded ?? {}).map(([reason, count]) => `${reason}: ${count}`),
+      ].join(", "));
+      if (reasons.length) summary.title = reasons.join("\n");
+      rowEl.cells[2].appendChild(summary);
+    }
     const actionCellEl = document.createElement("td");
     const cancelEl = document.createElement("button");
     cancelEl.type = "button";
@@ -2393,6 +2405,9 @@ const deviceSettingsState = {
   requestVersion: 0,
   loading: false,
   saving: false,
+  savedEui: "",
+  savedPrimary: "",
+  proposalPending: false,
 };
 
 function getSelectedValue(record, paths) {
@@ -2409,10 +2424,13 @@ function projectSelectedDevice(record) {
     "extAddress", "extaddr", "Extended MAC",
     "attributes.extAddress", "attributes.extaddr",
   ]));
+  const observedEui = getColumnValue(record, "eui") ?? getColumnValue(record, "attributes.eui");
+  const canonicalEui = canonicalLabelEui(observedEui);
   return {
     rloc16: getSelectedValue(record, ["rloc16", "attributes.rloc16"]),
     extAddress,
-    observedEui: getColumnValue(record, "eui") ?? getColumnValue(record, "attributes.eui"),
+    observedEui,
+    usableEui: canonicalEui === "ffffffffffffffff" ? "" : canonicalEui,
     deviceLabel: getSelectedValue(record, [
       "deviceLabel", "device_label",
       "attributes.deviceLabel", "attributes.device_label",
@@ -2442,13 +2460,57 @@ function setDeviceSettingsStatus(message = "", isError = false) {
 }
 
 function showSavedDeviceMetadata(payload) {
-  for (const [id, value] of [["stored-eui", payload?.eui], ["comment", payload?.comment]]) {
+  deviceSettingsState.savedEui = canonicalLabelEui(payload?.eui);
+  deviceSettingsState.savedPrimary = payload?.extAddress ?? "";
+  for (const [id, value] of [
+    ["saved-primary", payload?.extAddress],
+    ["stored-eui", payload?.eui],
+    ["history", payload?.previousExtAddresses?.join(", ")],
+    ["comment", payload?.comment],
+  ]) {
     const text = document.getElementById(`device-${id}`);
     const row = document.getElementById(`device-${id}-row`);
     if (!text || !row) continue;
     text.textContent = toText(value);
     row.hidden = !text.textContent;
   }
+}
+
+function clearLabelProposal() {
+  deviceSettingsState.proposalPending = false;
+  document.getElementById("device-label-proposals").replaceChildren();
+}
+
+function showLabelProposals(payload) {
+  clearLabelProposal();
+  const descriptions = {
+    move: "Move label to selected address",
+    return: "Restore selected address as primary",
+    "update-owner": "Edit saved device only",
+    "label-only": "Save label only; keep stored identity",
+  };
+  const messages = {
+    "different-identity-at-selected-address": "The observed EUI conflicts with the identity saved for this address.",
+    "observed-eui-owned-by-another-primary": "The observed EUI already belongs to a saved device.",
+    "historical-address-requires-owner-confirmation": "This address is in a saved device's history.",
+    "stale-confirmation": "The saved map changed. Review the current label before retrying.",
+    "invalid-map-ownership": "The label map contains conflicting owners. Resolve them before saving.",
+  };
+  const container = document.getElementById("device-label-proposals");
+  const fragment = document.createDocumentFragment();
+  for (const { action, revision, ownerExtAddress, ownerLabel } of payload.proposals ?? []) {
+    if (!Object.hasOwn(descriptions, action)) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = descriptions[action];
+    button.addEventListener("click", () => void saveSelectedDeviceLabel({ action, revision }));
+    const row = document.createElement("div");
+    row.append(`${ownerLabel} (${ownerExtAddress}): `, button);
+    fragment.append(row);
+    deviceSettingsState.proposalPending = true;
+  }
+  container.append(fragment);
+  setDeviceSettingsStatus(messages[payload.reason] || "Device label was not saved.", true);
 }
 
 function updateDeviceSettingsControls() {
@@ -2461,9 +2523,17 @@ function updateDeviceSettingsControls() {
   const pending = deviceSettingsState.loading || deviceSettingsState.saving;
   const currentLabel = inputEl.value.trim();
   const changed = currentLabel !== deviceSettingsState.loadedLabel;
+  const observed = deviceSettingsState.projection?.usableEui;
+  const canFillEui = observed && !deviceSettingsState.savedEui &&
+    deviceSettingsState.savedPrimary === deviceSettingsState.projection?.extAddress;
+  const proposal = deviceSettingsState.proposalPending;
   inputEl.disabled = !hasDevice || pending;
-  saveEl.disabled = !hasDevice || pending || !changed || Boolean(getDeviceLabelValidationError(inputEl.value));
-  cancelEl.disabled = !hasDevice || pending || !changed;
+  saveEl.disabled = !hasDevice || pending || proposal || (!changed && !canFillEui) ||
+    Boolean(getDeviceLabelValidationError(inputEl.value));
+  cancelEl.disabled = !hasDevice || pending || (!changed && !proposal);
+  for (const button of document.getElementById("device-label-proposals").querySelectorAll("button")) {
+    button.disabled = pending;
+  }
 }
 
 function displaySelectedDevice(record, loadedLabel = null) {
@@ -2480,10 +2550,15 @@ function displaySelectedDevice(record, loadedLabel = null) {
   deviceSettingsState.loadedLabel = loadedLabel ?? fallbackLabel;
   document.getElementById("device-rloc16").textContent = projection?.rloc16 ?? "";
   document.getElementById("device-extaddress").textContent = projection?.extAddress ?? "";
+  const observed = toText(projection?.observedEui);
+  document.getElementById("device-observed-eui").textContent =
+    observed && !projection?.usableEui ? `${observed} (unusable)` : observed;
+  document.getElementById("device-observed-eui-row").hidden = !observed;
   document.getElementById("device-label").value = deviceSettingsState.loadedLabel;
   document.getElementById("device-name").textContent = projection?.name ?? "";
   document.getElementById("device-name-row").hidden = !projection?.name;
   showSavedDeviceMetadata();
+  clearLabelProposal();
   setDeviceSettingsStatus();
   updateDeviceSettingsControls();
 }
@@ -2497,12 +2572,13 @@ async function loadSelectedDeviceLabel() {
   const isCurrent = () => requestVersion === deviceSettingsState.requestVersion
     && extAddress === deviceSettingsState.projection?.extAddress;
   deviceSettingsState.loading = true;
+  clearLabelProposal();
   setDeviceSettingsStatus("Loading device label...");
   updateDeviceSettingsControls();
 
   try {
-    const eui = canonicalLabelEui(projection.observedEui);
-    const suffix = eui ? `?eui=${encodeURIComponent(eui)}` : "";
+    const eui = projection.usableEui;
+    const suffix = `?resolution=1${eui ? `&eui=${encodeURIComponent(eui)}` : ""}`;
     const response = await trackedFetch(`/api/device/${encodeURIComponent(extAddress)}${suffix}`, {
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -2532,10 +2608,11 @@ async function loadSelectedDeviceLabel() {
   }
 }
 
-async function saveSelectedDeviceLabel() {
+async function saveSelectedDeviceLabel(confirmation = null) {
   const projection = deviceSettingsState.projection;
   const inputEl = document.getElementById("device-label");
-  if (!projection?.hasValidExtAddress || deviceSettingsState.saving) return;
+  if (!projection?.hasValidExtAddress || deviceSettingsState.loading || deviceSettingsState.saving ||
+      (!confirmation && deviceSettingsState.proposalPending)) return;
 
   const deviceLabel = inputEl.value.trim();
   const validationError = getDeviceLabelValidationError(inputEl.value);
@@ -2548,43 +2625,52 @@ async function saveSelectedDeviceLabel() {
   const extAddress = projection.extAddress;
   const selectedRecord = deviceSettingsState.record;
   const requestVersion = ++deviceSettingsState.requestVersion;
+  const isCurrent = () => requestVersion === deviceSettingsState.requestVersion &&
+    extAddress === deviceSettingsState.projection?.extAddress;
   deviceSettingsState.saving = true;
   setDeviceSettingsStatus("Saving device label...");
   updateDeviceSettingsControls();
 
   try {
-    const response = await trackedFetch(`/api/device/${encodeURIComponent(extAddress)}`, {
-      method: "PATCH",
+    const response = await trackedFetch(`/api/device/${encodeURIComponent(extAddress)}/label-save`, {
+      method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
         deviceLabel,
-        ...(projection.observedEui != null && projection.observedEui !== ""
-          ? { observedEui: projection.observedEui } : {}),
+        ...(projection.usableEui ? { observedEui: projection.usableEui } : {}),
+        ...(confirmation ? { confirmation } : {}),
       }),
     });
-    const payload = await response.json().catch(() => ({}));
-    if (requestVersion !== deviceSettingsState.requestVersion ||
-        extAddress !== deviceSettingsState.projection?.extAddress) return;
+    const payload = await response.json();
+    if (response.status === 409) {
+      if (isCurrent()) showLabelProposals(payload);
+      return;
+    }
     if (!response.ok) {
       throw new Error(payload.error || `Unable to save device label (HTTP ${response.status}).`);
     }
 
-    const savedLabel = toText(payload.deviceLabel).trim() || deviceLabel;
-    setStaticDeviceLabel(extAddress, savedLabel, payload.eui);
-    renderCurrentView({ force: true });
-    displaySelectedDevice(selectedRecord, savedLabel);
-    showSavedDeviceMetadata(payload);
-    const savedMessage = response.status === 201 ? "Device label added." : "Device label saved.";
-    if (payload.euiOutcome === "skipped-owned-by" && payload.euiOwner) {
-      const { deviceLabel: ownerLabel, extAddress: ownerAddress } = payload.euiOwner;
-      setDeviceSettingsStatus(`${savedMessage} EUI not added: already recorded for ${ownerLabel} (${ownerAddress}). Review both addresses with device-label --sync-eui.`);
-    } else if (payload.euiOutcome === "skipped-different") {
-      setDeviceSettingsStatus(`${savedMessage} Observed EUI differs from the stored EUI; the stored EUI was kept.`);
-    } else {
-      setDeviceSettingsStatus(savedMessage);
+    let refreshError;
+    try {
+      await loadStaticLabelMap({ cacheOnly: true });
+    } catch (error) {
+      refreshError = error;
     }
+    if (!isCurrent()) return;
+    if (!refreshError) {
+      renderCurrentView({ force: true });
+      if (deviceSettingsState.projection && deviceSettingsState.projection.extAddress !== extAddress) return;
+    }
+    displaySelectedDevice(selectedRecord, payload.record.deviceLabel);
+    showSavedDeviceMetadata(payload.record);
+    updateDeviceSettingsControls();
+    setDeviceSettingsStatus(
+      refreshError ? `Saved, refresh failed: ${refreshError.message}` :
+        response.status === 201 ? "Device label added." : "Device label saved.",
+      Boolean(refreshError),
+    );
   } catch (error) {
-    if (requestVersion !== deviceSettingsState.requestVersion) return;
+    if (!isCurrent()) return;
     setDeviceSettingsStatus(error.message || "Unable to save device label.", true);
   } finally {
     if (requestVersion === deviceSettingsState.requestVersion) {
@@ -2604,20 +2690,28 @@ function initDeviceSettings() {
   });
 
   const inputEl = document.getElementById("device-label");
-  inputEl.addEventListener("input", updateDeviceSettingsControls);
+  inputEl.addEventListener("input", () => {
+    clearLabelProposal();
+    setDeviceSettingsStatus();
+    updateDeviceSettingsControls();
+  });
   inputEl.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      void saveSelectedDeviceLabel();
+      if (!document.getElementById("btn-device-settings-save").disabled) {
+        void saveSelectedDeviceLabel();
+      }
     } else if (event.key === "Escape") {
       event.preventDefault();
       inputEl.value = deviceSettingsState.loadedLabel;
+      clearLabelProposal();
       setDeviceSettingsStatus();
       updateDeviceSettingsControls();
     }
   });
   document.getElementById("btn-device-settings-cancel").addEventListener("click", () => {
     inputEl.value = deviceSettingsState.loadedLabel;
+    clearLabelProposal();
     setDeviceSettingsStatus();
     updateDeviceSettingsControls();
   });

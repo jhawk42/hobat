@@ -131,21 +131,36 @@ def _rest_observations(files, network_id, now, max_age):
                 or completed > now or (now - started).total_seconds() > max_age):
             return {}
         items = outcome["items"]
-        results = outcome["deviceResults"]
-        if not isinstance(items, list) or not isinstance(results, list):
+        if not isinstance(items, list):
             return {}
-        recovery = outcome.get("diagnosticRecovery", {}).get("devices", [])
-        if not isinstance(recovery, list):
-            return {}
-        recovered = {
-            normalize_valid_extaddr(item["extAddress"])
-            for item in recovery
-            if isinstance(item, dict) and item.get("recoveryKind") != "none"
-            and item.get("extAddress")
-        }
+        direct = _rest_direct_results(outcome, started, completed)
     except (ValueError, TypeError, KeyError, AttributeError):
         return {}
+    observations = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            address = normalize_valid_extaddr(item["extAddress"])
+            eui = normalize_valid_eui(item["eui"])
+            if (address, item.get("id"), _time(item["created"])) in direct:
+                observations.setdefault(address, set()).add(eui)
+        except (KeyError, ValueError, TypeError):
+            continue
+    return observations
 
+
+def _rest_direct_results(outcome, started, completed):
+    results = outcome["deviceResults"]
+    recovery = outcome.get("diagnosticRecovery", {}).get("devices", [])
+    if not isinstance(results, list) or not isinstance(recovery, list):
+        raise ValueError("invalid REST device result or recovery inventory")
+    recovered = {
+        normalize_valid_extaddr(item["extAddress"])
+        for item in recovery
+        if isinstance(item, dict) and item.get("recoveryKind") != "none"
+        and item.get("extAddress")
+    }
     direct = set()
     for result in results:
         if not isinstance(result, dict) or result.get("status") != "completed":
@@ -163,18 +178,7 @@ def _rest_observations(files, network_id, now, max_age):
                 direct.add((address, diagnostic_id, created))
         except (ValueError, KeyError, TypeError):
             continue
-    observations = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        try:
-            address = normalize_valid_extaddr(item["extAddress"])
-            eui = normalize_valid_eui(item["eui"])
-            if (address, item.get("id"), _time(item["created"])) in direct:
-                observations.setdefault(address, set()).add(eui)
-        except (KeyError, ValueError, TypeError):
-            continue
-    return observations
+    return direct
 
 
 def _cache_disagreements(files, network_id):

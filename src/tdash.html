@@ -747,13 +747,17 @@
         <div id="device-settings-panel">
             <ul id="device-settings-list" class="node-details-list">
               <li class="detail-kv-row"><span class="detail-kv-key">rloc16:</span><span id="device-rloc16" class="detail-kv-value"></span></li>
-              <li class="detail-kv-row"><span class="detail-kv-key">extAddress:</span><span id="device-extaddress" class="detail-kv-value"></span></li>
+              <li class="detail-kv-row"><span class="detail-kv-key">Selected address:</span><span id="device-extaddress" class="detail-kv-value"></span></li>
               <li class="detail-kv-row device-label-row"><label class="detail-kv-key" for="device-label">deviceLabel:</label><input type="text" id="device-label" name="device-label" maxlength="128" placeholder="Enter device label" aria-describedby="device-settings-status" disabled></li>
               <li id="device-name-row" class="detail-kv-row" hidden><span class="detail-kv-key">name:</span><span id="device-name" class="detail-kv-value"></span></li>
+              <li id="device-saved-primary-row" class="detail-kv-row" hidden><span class="detail-kv-key">Saved primary:</span><span id="device-saved-primary" class="detail-kv-value"></span></li>
+              <li id="device-observed-eui-row" class="detail-kv-row" hidden><span class="detail-kv-key">Observed EUI:</span><span id="device-observed-eui" class="detail-kv-value"></span></li>
               <li id="device-stored-eui-row" class="detail-kv-row" hidden><span class="detail-kv-key">Stored EUI:</span><span id="device-stored-eui" class="detail-kv-value"></span></li>
+              <li id="device-history-row" class="detail-kv-row" hidden><span class="detail-kv-key">Previous addresses:</span><span id="device-history" class="detail-kv-value"></span></li>
               <li id="device-comment-row" class="detail-kv-row" hidden><span class="detail-kv-key">Comment:</span><span id="device-comment" class="detail-kv-value"></span></li>
             </ul>
             <p id="device-settings-status" class="device-settings-status" role="status" aria-live="polite"></p>
+            <div id="device-label-proposals" aria-label="Device label conflict options"></div>
             <div class="device-settings-actions">
               <button id="btn-device-settings-cancel" title="Cancel device settings changes" disabled>Cancel</button>
               <button id="btn-device-settings-save" title="Save device settings" disabled>Apply Changes</button>

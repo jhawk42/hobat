@@ -12,11 +12,16 @@ import json
 import logging
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Protocol
 
 from td_collection_outcomes import STATUSES
-from td_const import OTBR_RESTAPI_DATASET_ACTIVE_FILENAME, TD_DATA_DIR_ARG
+from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME, OTBR_RESTAPI_DATASET_ACTIVE_FILENAME, TD_DATA_DIR_ARG
+from td_device_label_maintenance import (
+    LOCK_ACQUIRED, _ACTIONS as _LABEL_ACTIONS, _EVIDENCE_FILES as _LABEL_FILES, _json as _label_json,
+)
+from td_device_label_sync import _digest
 from td_logging import format_event, redact_command_args, redact_sensitive_text
 from td_network_identity import canonical_ext_pan_id
 from td_scheduler import SchedulerSettings, is_second_sunday
@@ -25,7 +30,10 @@ from util_data import read_network_scope
 _LOG = logging.getLogger(__name__)
 _REVISION = 1
 _TAIL_BYTES = 64 * 1024
-_BUDGET = {"probe": 30, "collection": 3600, "processing": 600, "maintenance": 1800}
+_BUDGET = {"probe": 30, "collection": 3600, "processing": 600, "maintenance": 1800, "label-maintenance": 120}
+_LABEL_LOCK_BUDGET = 120
+_LABEL_OUTPUT_LIMIT = 8192
+_LABEL_STEP_ID = "device-label:maintain"
 _TIMING = {"timing_kind": "scheduler-process", "timing_unit": "s", "timing_precision_s": 0.001}
 
 
@@ -42,6 +50,7 @@ class Runner(Protocol):
     def __call__(
         self, args: list[str], *, timeout_s: int, run_cmd: str,
         on_line: Callable[[str, str], None],
+        lock_deadline: float | None = None, commit_intent: Path | None = None,
     ) -> Awaitable[RunnerResult]: ...
 
 
@@ -125,7 +134,86 @@ def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
                "--allow-partial", "--json"))
         for dataset in (*_SOURCE_UNIFIED, _MULTI_UNIFIED)
     )
-    return (*_COLLECTION, *unified, _HEALTH, purge, _REPACK)
+    if settings.device_label_mode == "off":
+        collection = _COLLECTION
+    else:
+        label = _Step(
+            _LABEL_STEP_ID, "device-label", "maintain", "label-maintenance",
+            ("device-label", "--maintain", "--network", network, "--max-evidence-age",
+             str(settings.device_label_max_age), "--json", "--summary",
+             *(("--auto-apply",) if settings.device_label_mode == "apply" else ())),
+        )
+        collection = (*_COLLECTION[:-1], label, _COLLECTION[-1])
+    return (*collection, *unified, _HEALTH, purge, _REPACK)
+
+
+def _label_result(evidence, result, network, automatic):
+    if result.stdout_truncated or evidence.truncated("stdout"):
+        return None
+    try:
+        payload = _label_json(evidence.label_stdout)
+        expected_mode = "automatic-apply" if automatic else "preview"
+        if (not isinstance(payload, dict) or type(payload.get("schemaVersion")) is not int
+                or payload["schemaVersion"] != 1 or payload.get("operation") != "maintain"
+                or payload.get("mode") != expected_mode or payload.get("network") != network
+                or payload.get("decisions") != []):
+            return None
+        state = payload.get("commitState")
+        status = payload.get("status")
+        counts = payload.get("counts")
+        sources = payload.get("sources")
+        if (not isinstance(counts, dict) or set(counts) != set(_LABEL_ACTIONS)
+                or any(type(value) is not int or value < 0 for value in counts.values())
+                or not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources)
+                or any(item.get("file") not in _LABEL_FILES for item in sources)):
+            return None
+        if result.returncode == 0:
+            if tuple(item["file"] for item in sources) != _LABEL_FILES:
+                return None
+            if not automatic:
+                valid = (status, state) == ("evaluated", "not-committed")
+            else:
+                applied = payload.get("appliedCount")
+                valid = (
+                    type(applied) is int and applied == sum(counts[key] for key in ("insert", "fill", "move", "return"))
+                    and (status, state) == (("applied", "committed") if applied > 0 else
+                                            ("no-change", "not-committed"))
+                    and evidence.label_acquired
+                )
+        else:
+            message = payload.get("error")
+            valid = (
+                result.returncode in (2, 3, 4, 5) and (status, state) == ("error", "not-committed")
+                and isinstance(message, str) and len(message) <= 512
+            )
+        if valid:
+            return {key: payload[key] for key in ("status", "commitState", "counts", "sources", "error")
+                    if key in payload}
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def _interrupted_label_commit(data_dir, intent):
+    try:
+        with intent.open("rb") as stream:
+            payload = _label_json(stream.read(513))
+        target, base = payload["target"], payload["base"]
+        if (not isinstance(target, str) or not re.fullmatch(r"[a-f0-9]{64}", target)
+                or base is not None and (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{64}", base))
+                or target == base):
+            return "commit-unknown"
+        try:
+            current = _digest((data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME).read_bytes())
+        except FileNotFoundError:
+            current = None
+        if current == target:
+            return "committed"
+        if current == base:
+            return "not-committed"
+    except (ValueError, OSError, TypeError, KeyError, RecursionError):
+        pass
+    return "commit-unknown"
 
 
 def _identity_reason(data_dir: Path, expected: str | None) -> str | None:
@@ -212,6 +300,8 @@ class _CommandEvidence:
         self.step = step
         self.correlation = dict(run_id=run_id, run_cmd=run_cmd)
         self.maintenance_stdout = bytearray()
+        self.label_stdout = bytearray()
+        self.label_acquired = False
         self.event_counts: Counter = Counter()
         self.level_counts: Counter = Counter()
         self.stream_sizes: Counter = Counter()
@@ -221,6 +311,14 @@ class _CommandEvidence:
     def on_line(self, stream: str, line: str) -> None:
         if self.stream_sizes[stream] <= _TAIL_BYTES:
             self.stream_sizes[stream] += len(line.encode("utf-8")) + 1
+        if self.step.id == _LABEL_STEP_ID:
+            if stream == "stdout":
+                if len(self.label_stdout) <= _LABEL_OUTPUT_LIMIT:
+                    self.label_stdout.extend((line + "\n").encode()[:_LABEL_OUTPUT_LIMIT + 1])
+                return
+            if line == LOCK_ACQUIRED:
+                self.label_acquired = True
+                return
         if self.step.id == _PURGE_ID and stream == "stdout":
             encoded = (line + "\n").encode("utf-8")[-_TAIL_BYTES:]
             overflow = len(self.maintenance_stdout) + len(encoded) - _TAIL_BYTES
@@ -270,6 +368,8 @@ class _CommandEvidence:
         return None
 
     def truncated(self, stream: str) -> bool:
+        if self.step.id == _LABEL_STEP_ID and stream == "stdout":
+            return self.stream_sizes[stream] > _LABEL_OUTPUT_LIMIT
         return self.stream_sizes[stream] > _TAIL_BYTES
 
 
@@ -279,10 +379,11 @@ def _utc(clock: Callable[[], datetime]) -> str:
 
 class _Run:
     def __init__(self, job_id, settings, data_dir, slot, quick, runner, progress, clock,
-                 maintenance_repack):
+                 maintenance_repack, label_lock):
         self.settings = settings
         self.data_dir = Path(data_dir)
         self.runner = runner
+        self.label_lock = label_lock
         self.progress = progress
         self.clock = clock
         self.quick = quick and slot is None and maintenance_repack is None
@@ -366,6 +467,46 @@ class _Run:
         _log("check_end", **identity, **result, finished_at=_utc(self.clock),
              duration_s=round(monotonic() - start, 3), timing_kind="in-process")
 
+    async def label_command(self, args, timeout_s, run_cmd, evidence, label_fields):
+        automatic = self.settings.device_label_mode == "apply"
+        network = args[args.index("--network") + 1]
+        result = RunnerResult(None)
+        if not automatic:
+            label_fields["commitState"] = "not-committed"
+            result = await self.runner(args, timeout_s=timeout_s, run_cmd=run_cmd,
+                                       on_line=evidence.on_line)
+            label_fields["result"] = _label_result(evidence, result, network, False)
+            return result
+        label_fields["commitState"] = "not-committed"
+        lock = self.label_lock
+        if lock is None:
+            return RunnerResult(None, error="missing label source lock")
+        deadline = monotonic() + _LABEL_LOCK_BUDGET
+        try:
+            async with asyncio.timeout(_LABEL_LOCK_BUDGET):
+                await lock.acquire()
+        except TimeoutError:
+            return RunnerResult(None, timed_out=True, error="source-lock-timeout")
+        try:
+            with TemporaryDirectory(prefix="hobat-label-") as directory:
+                intent = Path(directory) / "intent.json"
+                label_fields["commitState"] = "commit-unknown"
+                try:
+                    result = await self.runner(
+                        args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=evidence.on_line,
+                        lock_deadline=deadline, commit_intent=intent,
+                    )
+                finally:
+                    payload = _label_result(evidence, result, network, True)
+                    label_fields["result"] = payload
+                    if payload is not None and not result.timed_out and result.error is None:
+                        label_fields["commitState"] = payload["commitState"]
+                    else:
+                        label_fields["commitState"] = _interrupted_label_commit(self.data_dir, intent)
+        finally:
+            lock.release()
+        return result
+
     async def command(self, step) -> None:
         args = list(step.args)
         if self.quick and step is _CLI_FETCH:
@@ -381,9 +522,13 @@ class _Run:
         started = monotonic()
         result = RunnerResult(None)
         cancelled = False
+        label_fields = {}
         try:
-            result = await self.runner(args, timeout_s=timeout_s, run_cmd=run_cmd,
-                                       on_line=evidence.on_line)
+            if step.id == _LABEL_STEP_ID:
+                result = await self.label_command(args, timeout_s, run_cmd, evidence, label_fields)
+            else:
+                result = await self.runner(args, timeout_s=timeout_s, run_cmd=run_cmd,
+                                           on_line=evidence.on_line)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -397,13 +542,15 @@ class _Run:
             if cancelled:
                 outcome, reason = "cancelled", "cancelled"
             elif result.timed_out:
-                outcome, reason = "timeout", "timeout"
+                outcome, reason = "timeout", result.error if step.id == _LABEL_STEP_ID and result.error else "timeout"
             elif result.error or result.returncode is None:
                 outcome, reason = "error", "runner-error"
             elif step.stage == "probe" and result.returncode == 1:
                 outcome, reason = "unavailable", "source-unavailable"
             elif result.returncode != 0:
                 outcome, reason = "failed", "preflight-error" if step.stage == "probe" else "nonzero-exit"
+            elif step.id == _LABEL_STEP_ID and label_fields.get("result") is None:
+                outcome, reason = "failed", "invalid-label-result"
             else:
                 outcome, reason = "completed", None
             status = outcome if outcome in {"cancelled", "completed"} else "failed"
@@ -417,6 +564,8 @@ class _Run:
             )
             if step.stage == "maintenance":
                 fields["maintenance_unconfirmed"] = outcome in {"cancelled", "timeout"}
+            if step.id == _LABEL_STEP_ID:
+                fields["device_label"] = {key: value for key, value in label_fields.items() if value is not None}
             if step.id == _PURGE_ID and outcome == "completed":
                 fields["deleted"] = evidence.purge_counts()
             self.results[step.id] = dict(step.identity(), run_cmd=run_cmd, **fields)
@@ -504,6 +653,7 @@ async def run_workflow(
     quick: bool, runner: Runner, progress: Callable[[dict], None],
     locks: Iterable[asyncio.Lock], clock: Callable[[], datetime],
     maintenance_repack: bool | None = None,
+    label_lock: asyncio.Lock | None = None,
 ) -> dict:
     """Run one chain under caller-ordered locks; runner receives td_cli action args.
 
@@ -512,5 +662,5 @@ async def run_workflow(
     propagated; no child output bodies are included in progress or result.
     """
     workflow = _Run(job_id, settings, data_dir, slot, quick, runner, progress, clock,
-                    maintenance_repack)
+                    maintenance_repack, label_lock)
     return await workflow.execute(locks)

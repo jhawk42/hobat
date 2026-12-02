@@ -737,6 +737,47 @@ td_cli {merge-dataset,merge-data} ...
 
 ### `device-label`
 
+`--maintain --network extpan:<id>` previews EUI-aware changes from cached
+diagnostics without writing the map or collecting data. The preview uses a
+seven-day age limit by default; override it with `--max-evidence-age`.
+It reports whether evidence used a capture timestamp or file mtime. New
+identities get a `found-<extAddress>` label unless a different
+`--fallback-device-label-prefix` is supplied.
+
+```bash
+python3 src/td_cli.py device-label --maintain --network extpan:0011223344556677 \
+  --json --report label-maintenance.json
+python3 src/td_cli.py device-label --maintain --network extpan:0011223344556677 \
+  --json --apply-preview label-maintenance.json --select CANDIDATE_ID
+```
+
+Repeat `--select` for each reviewed change. Apply rejects stale reports and
+unknown or blocked selections. Moves preserve the old primary in history;
+an observed old primary can block a move even without an EUI. A successful
+write backs up the previous map. This command does not change the existing
+bulk import, `--sync-eui`, or health-roster workflows.
+
+Use `--json --summary` for counts and source outcomes without per-row
+details. Add `--auto-apply` to apply the eligible decisions in one locked
+transaction (default evidence age: 24 hours). This mode can use retained
+CLI fetch-all and multicast snapshots and direct REST fetch-all results,
+including individually qualified results from partial collections. REST
+items and list exports cannot authorize changes by themselves. A missing
+or unknown network companion is reported as operator-assumed; a bad
+companion or one for a different network blocks the operation.
+
+The dashboard's ownership-aware save uses `device-label --save-label
+<extAddress>` with a JSON request on stdin. The request carries `deviceLabel`
+and optional `observedEui`, `comment`, and `confirmation`. A confirmation
+uses the `action` and `revision` returned in a proposal for the same draft.
+The map is not modified until any required confirmation has been revalidated
+under the map lock. This is separate from the legacy `--update-extaddr`.
+
+The new JSON operations report a version, mode, status, and commit state.
+Exit codes are 0 for evaluation or success, 2 for invalid inputs or stale
+reviewed maintenance, 3 for a busy map, 4 for I/O/transaction failure, and
+5 for a rejected or pending ownership change.
+
 ```text
 td_cli device-label [--read-extaddr EXTADDR | --update-extaddr EXTADDR]
                     [--device-label DEVICE_LABEL] [--eui EUI | --observed-eui EUI]

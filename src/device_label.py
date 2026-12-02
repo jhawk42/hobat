@@ -213,7 +213,7 @@ def _load_static_records_strict(extaddr_json_path, *, allow_missing=False, finge
     return records
 
 
-def read_device_label(extaddr_json_path, extaddr, *, observed_eui=None):
+def read_device_label(extaddr_json_path, extaddr, *, observed_eui=None, resolution=False):
     """Read one device label from the static map without mutating it."""
     normalized_extaddr = normalize_valid_extaddr(extaddr)
     records = _load_static_records_strict(extaddr_json_path)
@@ -222,22 +222,22 @@ def read_device_label(extaddr_json_path, extaddr, *, observed_eui=None):
         raise ValueError("duplicate extAddress in static map")
     for record, address in zip(records, addresses):
         if address == normalized_extaddr:
-            return _label_result(record)
+            return _label_result(record, resolution="primary" if resolution else None)
     historical = [record for record in records if any(
         normalize_valid_extaddr(value) == normalized_extaddr
         for value in record.get("previousExtAddresses", [])
     )]
     if len(historical) == 1:
-        return _label_result(historical[0])
+        return _label_result(historical[0], resolution="history" if resolution else None)
     if observed_eui is not None:
         eui = normalize_valid_eui(observed_eui)
         matches = [record for record in records if _record_eui(record) == eui]
         if len(matches) == 1:
-            return _label_result(matches[0])
+            return _label_result(matches[0], resolution="eui" if resolution else None)
     raise ExtaddrNotFoundError(normalized_extaddr)
 
 
-def _label_result(record):
+def _label_result(record, *, resolution=None):
     result = {
         "extAddress": _record_extaddr(record),
         "deviceLabel": normalize_valid_device_label(
@@ -247,6 +247,12 @@ def _label_result(record):
     if (eui := _record_eui(record)) is not None:
         result["eui"] = eui
     result.update({key: record[key] for key in ("comment", "lastUpdated") if key in record})
+    if resolution is not None:
+        result.update(
+            resolution=resolution,
+            previousExtAddresses=[normalize_valid_extaddr(value)
+                                   for value in record.get("previousExtAddresses", [])],
+        )
     return result
 
 
@@ -611,6 +617,10 @@ def main(argv=None):
     )
     operation_group.add_argument('--sync-eui', action='store_true',
                                  help='Preview changes backed by recorded EUI evidence')
+    operation_group.add_argument('--maintain', action='store_true',
+                                 help='Preview EUI-aware label maintenance from cached diagnostics')
+    operation_group.add_argument('--save-label', metavar='EXTADDR',
+                                 help='Save an ownership-aware label request read as JSON from stdin')
     operation_group.add_argument('--suggest-ha-matter', action='store_true',
                                  help='Preview names from cached HA Matter NodeLabel attributes')
     operation_group.add_argument('--suggest-hap', type=Path, metavar='CAPTURE_DIR',
@@ -635,12 +645,19 @@ def main(argv=None):
     parser.add_argument('--after-capture', type=Path, metavar='DIR')
     parser.add_argument('--keep', action='append', metavar='EXTADDR')
     parser.add_argument('--from-preview', type=Path, metavar='FILE')
+    parser.add_argument('--apply-preview', type=Path, metavar='FILE',
+                        help='Apply explicitly selected maintenance decisions from a saved report')
+    parser.add_argument('--report', type=Path, metavar='FILE', help='Save the maintenance preview')
+    parser.add_argument('--json', dest='json_output', action='store_true',
+                        help='Emit the maintenance result as JSON')
+    parser.add_argument('--auto-apply', action='store_true',
+                        help='Apply only qualified recent cache decisions without a review artifact')
+    parser.add_argument('--summary', action='store_true', help='Omit per-row maintenance output')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--select', action='append', metavar='ID')
     selection.add_argument('--all-eligible', action='store_true')
     parser.add_argument(
         '--merge-input-file',
-        default=OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
         help=f'Merge input file name (default: {OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME})'
     )
     parser.add_argument(
@@ -655,19 +672,58 @@ def main(argv=None):
         '--fallback-device-label-prefix',
         help=(
             'Generate PREFIX-extaddr labels for merge records with no usable '
-            'deviceLabel, device_label, or name'
+            'deviceLabel, device_label, or name; defaults to found for --maintain'
         ),
     )
     parser.add_argument('--datadir', default=None, help=TD_DATA_DIR_ARG_HELP)
     parser.add_argument('--dry-run', action='store_true', help='Preview a bulk merge without writing')
     args = parser.parse_args(argv)
 
+    if args.save_label is not None:
+        legacy_flags = (args.merge_mdns_br, args.merge_topology_all, args.merge_name_override,
+                        args.dry_run, args.yes, args.apply, args.all_eligible, args.auto_apply, args.summary)
+        other_values = (
+            args.merge_input_file, args.fallback_device_label_prefix, args.device_label, args.eui,
+            args.observed_eui, args.comment, args.source, args.network, args.max_evidence_age,
+            args.before_capture, args.after_capture, args.keep, args.from_preview, args.apply_preview,
+            args.report, args.select,
+        )
+        if any(legacy_flags) or any(value is not None for value in other_values):
+            parser.error('--save-label accepts only a target address, --datadir and --json')
+        from td_device_label_maintenance import run_save_label
+
+        return run_save_label(args.save_label, resolve_data_dir(data_dir=args.datadir, create_default=False))
+
+    if args.maintain:
+        if args.network is None:
+            parser.error('--maintain requires --network')
+        if (args.merge_mdns_br or args.merge_topology_all or args.merge_input_file is not None
+                or args.merge_name_override or args.dry_run or args.yes or args.apply
+                or args.all_eligible or any(value is not None for value in (
+                    args.device_label, args.eui, args.observed_eui, args.comment,
+                    args.source, args.before_capture, args.after_capture, args.keep, args.from_preview,
+                ))):
+            parser.error('--maintain does not accept legacy operation options')
+        if bool(args.apply_preview) != bool(args.select):
+            parser.error('--apply-preview and explicit --select IDs are required together')
+        if args.auto_apply and (args.apply_preview or not args.summary):
+            parser.error('--auto-apply requires --summary and cannot apply a saved preview')
+        if args.summary and (not args.json_output or args.apply_preview):
+            parser.error('--summary requires JSON and cannot apply a saved preview')
+        if args.report and (args.apply_preview or args.summary or not args.json_output):
+            parser.error('--report requires a JSON preview')
+        from td_device_label_maintenance import run_maintenance
+
+        return run_maintenance(args, resolve_data_dir(data_dir=args.datadir, create_default=False))
+    if args.apply_preview or args.report or args.json_output or args.auto_apply or args.summary:
+        parser.error('--apply-preview, --report, --json, --auto-apply and --summary require --maintain')
+
     single_record_operation = args.read_extaddr is not None or args.update_extaddr is not None
     suggestion = args.suggest_ha_matter or args.suggest_hap is not None or args.compare_eve is not None
     bulk_options_used = (
         args.merge_mdns_br
         or args.merge_topology_all
-        or args.merge_input_file != OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME
+        or args.merge_input_file not in (None, OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME)
         or args.merge_name_override
         or args.fallback_device_label_prefix is not None
     )
@@ -824,7 +880,7 @@ def main(argv=None):
     elif args.merge_topology_all:
         merge_input_file = Path(MERGED_TOPOLOGY_ALL_FILENAME)
     else:
-        merge_input_file = Path(args.merge_input_file)
+        merge_input_file = Path(args.merge_input_file or OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME)
 
     if not merge_input_file.is_file():
         # try using the specified merge input file as a filename under data directory

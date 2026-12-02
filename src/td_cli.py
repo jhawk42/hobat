@@ -1427,7 +1427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.command in ("device-label", "merge-extaddr")
         and any(option.partition("=")[0] in (
             "--read-extaddr", "--update-extaddr", "--sync-eui", "--suggest-ha-matter", "--suggest-hap",
-            "--compare-eve",
+            "--compare-eve", "--maintain", "--save-label",
         ) for option in extras)
     ) or (
         args.command == "otbr-cli"

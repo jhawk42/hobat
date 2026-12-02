@@ -29,6 +29,8 @@ class SchedulerSettings:
     start_time: time = time(4, 20)
     retention_override: int | None = None
     ext_pan_id: str | None = None
+    device_label_mode: str = "off"
+    device_label_max_age: int = 86400
 
     @classmethod
     def from_env(cls, enabled: bool, env: Mapping[str, str]) -> "SchedulerSettings":
@@ -50,7 +52,17 @@ class SchedulerSettings:
                 ext_pan_id = canonical_ext_pan_id(env.get(TD_EXT_PAN_ID_ENV_VAR))
             except ValueError as exc:
                 raise ValueError("Enabled scheduler requires a valid TD_EXT_PAN_ID") from exc
-        return cls(enabled, time.fromisoformat(start), override, ext_pan_id)
+        label_mode = env.get("TD_SCHEDULER_DEVICE_LABEL_MODE", "off")
+        if label_mode not in ("off", "report", "apply"):
+            raise ValueError("TD_SCHEDULER_DEVICE_LABEL_MODE must be off, report, or apply")
+        raw_age = env.get("TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS", "86400")
+        try:
+            label_age = int(raw_age) if re.fullmatch(r"[0-9]+", raw_age) else 0
+        except ValueError:
+            label_age = 0
+        if label_age < 1:
+            raise ValueError("TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS must be a positive integer")
+        return cls(enabled, time.fromisoformat(start), override, ext_pan_id, label_mode, label_age)
 
     @property
     def keep_days(self) -> int:

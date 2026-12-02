@@ -10,8 +10,10 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 
+from td_device_label_maintenance import COMMIT_INTENT_ENV, LOCK_ACQUIRED, LOCK_DEADLINE_ENV
 from td_logging import RUN_COMMAND_ENV, redact_sensitive_output
 from util_subprocess import close_subprocess_pipes, signal_subprocess
 
@@ -145,11 +147,18 @@ async def _supervise(
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None,
     on_process_ended: Callable[[], None] | None,
     stop: asyncio.Event,
+    lock_deadline: float | None = None,
+    commit_intent: Path | None = None,
 ) -> SchedulerCLIResult:
     if stop.is_set():
         return SchedulerCLIResult(None)
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     env[RUN_COMMAND_ENV] = run_cmd
+    env.pop(LOCK_DEADLINE_ENV, None)
+    env.pop(COMMIT_INTENT_ENV, None)
+    if lock_deadline is not None and commit_intent is not None:
+        env[LOCK_DEADLINE_ENV] = str(lock_deadline)
+        env[COMMIT_INTENT_ENV] = str(commit_intent)
     try:
         process = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).with_name("td_cli.py")),
@@ -248,6 +257,8 @@ async def run_scheduler_cli(
     on_line: LineCallback | None,
     on_process_started: Callable[[asyncio.subprocess.Process], None] | None,
     on_process_ended: Callable[[], None] | None,
+    lock_deadline: float | None = None,
+    commit_intent: Path | None = None,
 ) -> SchedulerCLIResult:
     """Run a CLI action; stream redacted lines (no terminators) before tail eviction.
 
@@ -259,11 +270,38 @@ async def run_scheduler_cli(
     if action_args[:1] == ("--datadir",):
         action_args = action_args[2:]  # Use only the server-resolved directory.
     stop = asyncio.Event()
+    acquired_at: float | None = None
+    acquired = asyncio.Event()
+
+    def observe(stream: StreamName, line: str) -> None:
+        nonlocal acquired_at
+        if stream == "stderr" and line == LOCK_ACQUIRED and acquired_at is None:
+            acquired_at = monotonic()
+            acquired.set()
+        if on_line is not None:
+            on_line(stream, line)
+
     supervisor = asyncio.create_task(_supervise(
-        action_args, data_dir, run_cmd, on_line, on_process_started,
-        on_process_ended, stop,
+        action_args, data_dir, run_cmd, observe if lock_deadline is not None else on_line,
+        on_process_started, on_process_ended, stop, lock_deadline, commit_intent,
     ))
+    lock_signal = asyncio.create_task(acquired.wait()) if lock_deadline is not None else None
     try:
+        if lock_signal is not None:
+            ready, _ = await asyncio.wait(
+                (supervisor, lock_signal), return_when=asyncio.FIRST_COMPLETED,
+                timeout=max(0, lock_deadline - monotonic()),
+            )
+            if supervisor in ready:
+                result = supervisor.result()
+                if result.returncode == 0 and (acquired_at is None or acquired_at >= lock_deadline):
+                    return replace(result, error="missing or late map lock signal")
+                return result
+            if acquired_at is None or acquired_at >= lock_deadline:
+                stop.set()
+                result = await asyncio.shield(supervisor)
+                return replace(result, returncode=None, timed_out=True, error="map-lock-timeout")
+            timeout_s = max(0, acquired_at + timeout_s - monotonic())
         finished, _ = await asyncio.wait((supervisor,), timeout=timeout_s)
         if finished:
             return supervisor.result()
@@ -279,3 +317,6 @@ async def run_scheduler_cli(
                 continue  # Repeated cancellation must not interrupt cleanup.
         supervisor.result()
         raise
+    finally:
+        if lock_signal is not None:
+            lock_signal.cancel()

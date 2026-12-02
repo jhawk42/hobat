@@ -311,6 +311,15 @@ Set these variables for `td_webserver` directly or in the Compose service's
 | `TD_SCHEDULER_ENABLED` | Off by default; set `1` to enable. |
 | `TD_SCHEDULER_START_TIME` | Local 24-hour `HH:MM`; defaults to `04:20`. |
 | `TD_SCHEDULER_KEEP_DAYS` | Optional positive override for nightly and System purge; otherwise 10. |
+| `TD_SCHEDULER_DEVICE_LABEL_MODE` | `off` (default), `report` (preview only), or `apply` (write eligible changes). Runs before `merge-dataset` and uses only cached evidence. |
+| `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` | Maximum cache evidence age for label maintenance, 86400 by default. Also applies to quick runs and retained snapshots. |
+
+Start with `report` and check source freshness, scope, decision counts, and
+conflicts in the scheduler job. An apply failure does not stop independent
+downstream processing. If the job reports `commit-unknown`, inspect the map
+before retrying; an updated backup does not prove a map commit. `merge-dataset`
+loads the latest saved map to fill missing labels; it preserves existing
+collector labels. Unified does not overlay the map onto raw collector labels.
 | `TD_EXT_PAN_ID` | Required when enabled; the target network's Extended PAN ID. |
 | `TZ` | Normal process timezone, e.g. `America/New_York`; verify the status zone, offset and next local/UTC slot before relying on the schedule. Restart after changing it. |
 

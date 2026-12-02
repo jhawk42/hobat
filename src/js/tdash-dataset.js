@@ -827,15 +827,30 @@ export function indexStaticLabelMap(entries, euiOwners = new Map()) {
   return primary;
 }
 
-export async function loadStaticLabelMap() {
+let staticLabelLoadGeneration = 0;
+
+export async function loadStaticLabelMap({ cacheOnly = false } = {}) {
+  const generation = ++staticLabelLoadGeneration;
+  const url = "/api/data/td-static-extaddr-device-label.json";
   try {
-    const { data } = await fetchJson("/api/data/td-static-extaddr-device-label.json");
-    if (Array.isArray(data)) {
-      const euiOwners = new Map();
-      staticExtaddrLabelMap = indexStaticLabelMap(data, euiOwners);
-      staticEuiOwners = euiOwners;
+    let data;
+    if (cacheOnly) {
+      const response = await trackedFetch(url, {
+        headers: { "Cache-Control": `only-if-cached, max-age=${_CACHE_ONLY_MAX_AGE_SECONDS}` },
+        cache: "no-store",
+      });
+      if (response.status !== 200) throw new Error(`Label map HTTP ${response.status}`);
+      data = await response.json();
+    } else {
+      ({ data } = await fetchJson(url));
     }
+    if (!Array.isArray(data)) throw new Error("Label map must be an array.");
+    if (generation !== staticLabelLoadGeneration) return;
+    const euiOwners = new Map();
+    staticExtaddrLabelMap = indexStaticLabelMap(data, euiOwners);
+    staticEuiOwners = euiOwners;
   } catch (err) {
+    if (cacheOnly) throw err;
     console.warn(
       "td-static-extaddr-device-label.json could not be loaded:",
       err,

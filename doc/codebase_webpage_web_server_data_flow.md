@@ -744,8 +744,7 @@ unique owner. If none matches, it returns 404.
 
 Omitting `comment` preserves any saved note; an empty string clears it.
 Comments may have at most 512 characters and no control characters.
-Device Details shows the saved EUI and comment as read-only values, not the
-previous-address list.
+The default GET and legacy PATCH payloads are unchanged.
 
 The server validates the 16-hex-digit address and label, acquires the
 `merge-extaddr` source lock and invokes the `device-label` CLI upsert. Its
@@ -764,7 +763,20 @@ replacement, serializing the dashboard save with other CLI writers. The
 server does not acquire this file lock itself. Display lookups use exact
 primary addresses before unambiguous previous addresses and unique EUI matches;
 explicit label
-edits still target only a primary address.
+legacy PATCH edits still target only a primary address.
+
+Device Settings opts in to `GET ?resolution=1` for the lookup kind and
+previous addresses. It saves through `POST /api/device/{extAddress}/label-save`,
+which passes a bounded JSON request to `device-label --save-label` over stdin
+under the same source lock. An EUI conflict returns 409 and can offer explicit
+owner-only, move, return, or label-only options. A confirmation binds the
+exact action, selected and saved addresses, draft and map revision; the CLI
+revalidates it under the map lock before writing. A stale confirmation does
+not fall through to an upsert. Device Settings shows the observed and saved
+identities separately and offers an EUI-only fill for a matching primary.
+After a save, the dashboard reloads the full map with no refresh action and
+rebuilds its address/history and EUI indexes before rendering. If that
+reload fails, the UI distinguishes a saved write from a refresh failure.
 
 ## Browser Application Layers
 

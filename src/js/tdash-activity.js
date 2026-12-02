@@ -51,6 +51,7 @@ function routeTemplate(pathname) {
   const templates = [
     [/^\/api\/job\/[^/]+$/, "/api/job/{job_id}"],
     [/^\/api\/device-action-jobs\/[^/]+$/, "/api/device-action-jobs/{job_id}"],
+    [/^\/api\/device\/[^/]+\/label-save$/, "/api/device/{extAddress}/label-save"],
     [/^\/api\/device\/[^/]+$/, "/api/device/{extAddress}"],
     [/^\/api\/health\/devices\/[^/]+$/, "/api/health/devices/{device_id}"],
   ];
