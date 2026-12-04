@@ -1784,7 +1784,7 @@
       "mergeStrategy": "none",
       "rowExtractor": "raw-array",
       "adaptor": "thread-watch",
-      "defaultPhysicsProfile": "mesh-compact",
+      "defaultPhysicsProfile": "mesh-balanced",
       "defaultLinkFilter": "all_links",
       "defaultView": "topology",
       "estimateActionCostSecs": 60,
