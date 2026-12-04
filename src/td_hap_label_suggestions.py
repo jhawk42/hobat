@@ -23,7 +23,7 @@ from td_network_identity import network_id_from_ext_pan_id
 from util_data import data_file_path, network_scope_path
 
 MAX_AGE = 86400
-MAX_SKEW = 300
+MAX_SKEW = 3600
 SCOPE = "_hap._udp.local."
 RECEIPT = "hap-capture.json"
 

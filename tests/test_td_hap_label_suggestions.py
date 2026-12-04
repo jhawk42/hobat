@@ -44,8 +44,8 @@ def _pair(directory, now, otbr, hap, *, end_pan=PAN):
     stages = {}
     for stage, name, data, pan, start, end in (
         ("network-start", OTBR_CLI_THREAD_NETWORK_INFO_FILENAME,
-         {"extPanId": PAN, "prefixOmr": "fd42::/64"}, PAN, now - 700, now - 690),
-        ("otbr", OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME, otbr, PAN, now - 690, now - 30),
+         {"extPanId": PAN, "prefixOmr": "fd42::/64"}, PAN, now - 4000, now - 3990),
+        ("otbr", OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME, otbr, PAN, now - 3990, now - 30),
         ("hap", MDNS_SCOPES_HAP_FILENAME, hap, PAN, now - 30, now - 20),
         ("network-end", OTBR_CLI_THREAD_NETWORK_INFO_FILENAME,
          {"extPanId": end_pan, "prefixOmr": "fd42::/64"}, end_pan, now - 20, now - 10),
@@ -71,7 +71,7 @@ def _pair(directory, now, otbr, hap, *, end_pan=PAN):
 def test_hap_preview_checks_unique_reply_match_and_time_limits(tmp_path):
     now = time.time()
     _pair(tmp_path, now, [
-        _reply(A, now - 325, "fd42::1", "fd42::2"), _reply(A, now - 326, "fd42::3"),
+        _reply(A, now - 3625, "fd42::1", "fd42::2"), _reply(A, now - 3626, "fd42::3"),
         _reply(B, now - 40, "fd42::2", "fd42::4"),
     ], [
         _hap("Hall", "fd42:0:0:0:0:0:0:1", now - 25, "Sensors"),

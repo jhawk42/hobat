@@ -916,7 +916,7 @@ own is not enough.
 The preview matches a HAP `_hap._udp.local.` OMR address to a single
 Thread extended address. The OTBR address and IPv6 list must come from the
 same correlated raw diagnostic reply. Both observations must be at most
-24 hours old and no more than five minutes apart. Existing primary and
+24 hours old and no more than one hour apart. Existing primary and
 previous addresses are excluded. The result keeps the original service
 name and decoded category separate and reports conflicts, ambiguous
 matches, and ineligible evidence. No collector or apply runs in preview
