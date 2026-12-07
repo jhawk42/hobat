@@ -134,11 +134,16 @@ class Dashboard:
             })
         elif path == "/api/device-actions" and method == "GET":
             route.fulfill(json={"enabled": True, "actions": []})
-        elif path.startswith("/api/device/") and method in {"GET", "PATCH"}:
+        elif path.startswith("/api/device/") and method == "GET":
             address = path.rsplit("/", 1)[1]
-            if method == "PATCH":
-                self.labels[address] = request.post_data_json["deviceLabel"]
-            route.fulfill(json={"deviceLabel": self.labels.get(address, "")})
+            route.fulfill(json={"extAddress": address, "deviceLabel": self.labels.get(address, "")})
+        elif path.startswith("/api/device/") and path.endswith("/label-save") and method == "POST":
+            address = path.split("/")[-2]
+            self.labels[address] = request.post_data_json["deviceLabel"]
+            route.fulfill(status=201, json={"record": {
+                "extAddress": address, "deviceLabel": self.labels[address],
+                "previousExtAddresses": [],
+            }})
         elif path == "/api/scheduler" and method == "GET":
             route.fulfill(json={"enabled": False, "paused": False, "keep_days": 10})
         elif path == "/api/jobs" and method in {"GET", "DELETE"}:
@@ -154,10 +159,14 @@ class Dashboard:
             route.fulfill(json={"status": "running"})
         elif path.startswith("/api/data/") and method == "GET":
             filename = path.rsplit("/", 1)[1]
-            if filename not in self.fixtures or "only-if-cached" not in request.headers.get(
-                    "cache-control", ""):
+            if (filename not in self.fixtures and filename != "td-static-extaddr-device-label.json"
+                    or "only-if-cached" not in request.headers.get(
+                        "cache-control", "")):
                 self.errors.append(("Unsafe data request", path, request.headers))
                 route.fulfill(status=403, body="cache-only fixture requests required")
+            elif filename == "td-static-extaddr-device-label.json":
+                route.fulfill(json=[{"extAddress": address, "deviceLabel": label}
+                                    for address, label in self.labels.items()])
             elif self.mode == "error" and "topology" in filename:
                 route.fulfill(status=503, json={"error": "Injected fixture failure"})
             elif self.mode == "async" and "topology" in filename:
@@ -237,9 +246,11 @@ def dashboard(request, dashboard_server):
             const jsonOriginal = response.json.bind(response);
             response.json = async () => {
               const payload = await jsonOriginal();
-              if (window.__heldLabel && String(args[0]).endsWith(window.__heldLabel)) {
+              if (window.__heldLabel &&
+                  new URL(args[0], window.location.href).pathname === `/api/device/${window.__heldLabel}`) {
                 window.__labelBodyWaiting = true;
                 await new Promise(resolve => { window.__releaseLabel = resolve; });
+                window.__labelBodyReleased = true;
               }
               if (window.__holdJobs && String(args[0]) === '/api/jobs') {
                 window.__jobsBodyWaiting = true;
@@ -269,6 +280,7 @@ def dashboard(request, dashboard_server):
             assert state.errors == [], state.errors
             unexpected = [(case, status, url) for case, status, url in state.responses
                           if not (status in {200, 304}
+                                  or status == 201 and url.endswith("/api/device/aa00000000000002/label-save")
                                   or status == 202 and case["mode"] == "async"
                                   and url.endswith("/api/data/td-otbr-cli-meshdiag-topology.json")
                                   or status == 503 and case["mode"] == "error"

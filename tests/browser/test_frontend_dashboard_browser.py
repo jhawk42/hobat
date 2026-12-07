@@ -179,6 +179,7 @@ def test_labels_stale_body_and_system_database_cleanup(dashboard):
     page.locator("#btn-device-details-settings").evaluate("(button) => button.click()")
     page.wait_for_function("() => !document.querySelector('#device-label').disabled")
     page.evaluate("() => { window.__heldLabel = null; window.__releaseLabel(); }")
+    page.wait_for_function("() => window.__labelBodyReleased === true")
     page.locator("#device-label").fill("Updated peer")
     page.locator("#btn-device-settings-save").click()
     page.wait_for_function("() => /saved|added/i.test("
