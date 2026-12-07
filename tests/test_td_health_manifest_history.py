@@ -92,6 +92,9 @@ EXPECTED = (
     ("d1a793f67bfa055cd209d49e66d3a44ffcc6793e",
      "1e753b7af609e9351336edb16cb18ddbc2739947369cfc1aef3e20ffd5c55bd0",
      "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"),
+    ("f3647a234d3e5e56b81fc868251342c93ffff88e",
+     "ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416",
+     "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"),
 )
 RETIRED_CURRENT_REVISION_INDEX = 17
 DATASET_ID = "otbr_cli_networkdiag_fetch_all"
@@ -133,7 +136,7 @@ def _resolve(resolver, dataset_id=DATASET_ID, **kwargs):
 
 
 def test_exact_snapshots_and_original_policy_metadata(resolver):
-    assert len(resolver.revisions) == 20
+    assert len(resolver.revisions) == 21
     assert len(resolver.declared_dataset_ids) == 23
     for revision, (commit, snapshot, projection) in zip(resolver.revisions, EXPECTED, strict=True):
         assert revision.commit == commit
@@ -201,6 +204,7 @@ def test_unified_exact_current_support_and_independent_vectors(resolver, dataset
         "manifest-sha256:43cdeb81065f5241ba0fa328c4eb63ffbdfb8dda231afc66eaca0ec3e71b94a0",
         "manifest-sha256:a9d2f9fa3acd706da5db7d58b9bcc7cfb6ea3753922e3b40ed8f27bac0348f2d",
         "manifest-sha256:1e753b7af609e9351336edb16cb18ddbc2739947369cfc1aef3e20ffd5c55bd0",
+        "manifest-sha256:ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416",
     )))
     previous = resolver.resolve_source(
         dataset_id, dataset.datasource_id, dataset.health_profile.profile_id,
@@ -295,11 +299,35 @@ def test_source_label_change_preserves_displaced_manifest_and_exact_contracts(re
 
 
 def test_thread_watch_default_view_preserves_displaced_health_contracts(resolver):
-    prior = resolver.revisions[-1]
+    prior = resolver.revisions[-2]
     presentation = json.loads(canonical_json(prior.manifest))
     entry = next(item for item in presentation["datasets"] if item["value"] == "thread_watch_devices")
     assert entry["defaultView"] == "table"
     entry["defaultView"] = "topology"
+    assert presentation == json.loads(canonical_json(resolver.revisions[-1].manifest))
+    assert prior.health_contract_digest == resolver.revisions[-1].health_contract_digest
+    for dataset_id, dataset in prior.datasets.items():
+        sample = "comparison-v1-unified"
+        source = resolver.resolve_source(
+            dataset_id, dataset.datasource_id, dataset.health_profile.profile_id, sample,
+            revision_id=prior.revision_id,
+        )
+        current = resolver.current_target(dataset_id)
+        assert source.status == "historical-contract"
+        assert source.source_revision_ids == (prior.revision_id,)
+        assert source.source_contract_digest == retained_replay_digest(current, sample)
+        assert target_contract_digest(dataset, sample, **POLICY_ARGS) == target_contract_digest(
+            current, sample, **POLICY_ARGS,
+        )
+        assert resolver.resolve_target(source, sample).reason is None
+
+
+def test_thread_watch_physics_default_preserves_displaced_health_contracts(resolver):
+    prior = resolver.revisions[-1]
+    presentation = json.loads(canonical_json(prior.manifest))
+    entry = next(item for item in presentation["datasets"] if item["value"] == "thread_watch_devices")
+    assert entry["defaultPhysicsProfile"] == "mesh-compact"
+    entry["defaultPhysicsProfile"] = "mesh-balanced"
     assert presentation == json.loads(canonical_json(resolver.current.manifest))
     assert prior.health_contract_digest == resolver.current.health_contract_digest
     for dataset_id, dataset in prior.datasets.items():

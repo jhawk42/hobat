@@ -75,6 +75,7 @@ _CURRENT_SAMPLE_SUPPORT = MappingProxyType({
 })
 # Reviewed schema-4 producers only; a structurally equivalent recipe is not proof.
 PRODUCER_SAMPLE_SUPPORT = MappingProxyType({
+    "ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416": _CURRENT_SAMPLE_SUPPORT,
     "1e753b7af609e9351336edb16cb18ddbc2739947369cfc1aef3e20ffd5c55bd0": _CURRENT_SAMPLE_SUPPORT,
     "a9d2f9fa3acd706da5db7d58b9bcc7cfb6ea3753922e3b40ed8f27bac0348f2d": _CURRENT_SAMPLE_SUPPORT,
     **{digest: _ORIGINAL_SAMPLE_SUPPORT for digest in _ROSTER_V1},

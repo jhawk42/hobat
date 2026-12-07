@@ -151,7 +151,7 @@ def test_reviewed_current_manifest_projection_and_archive_agree() -> None:
     resolver = load_manifest_history()
     current = load_health_manifest()
     assert resolver.current.datasets == current.datasets
-    assert resolver.current.manifest_digest == "ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416"
+    assert resolver.current.manifest_digest == "6cfbe12906635a5c341617609d2b8d84d14ea29412171cfa9ae8739fec66763a"
     assert resolver.current.health_contract_digest == "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"
     assert canonical_digest(health_projection(resolver.current.manifest)) == resolver.current.health_contract_digest
     assert resolver.current.revision_id not in {revision.revision_id for revision in resolver.revisions}

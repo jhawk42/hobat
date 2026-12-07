@@ -227,6 +227,12 @@ Only presentation changed; health projection
 `a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4`
 and its reviewed sample, replay, and target contracts remain unchanged.
 
+The Thread Watch physics-default change archives the displaced manifest from
+`f3647a2` (`ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416`).
+Only presentation changed; the health projection and reviewed sample, replay,
+and target contracts above remain unchanged. Archive membership does not
+broaden producer support or change lineage, backup/rollback, or rerun guarantees.
+
 After migration, refresh a native assessment from cached snapshots before
 normal dashboard use when the report identifies a policy transition or
 context-dependent current coverage:

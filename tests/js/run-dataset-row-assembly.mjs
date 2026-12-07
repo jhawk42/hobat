@@ -269,6 +269,7 @@ const threadWatchEntry = DATASET_REGISTRY.find(
   (dataset) => dataset.value === "thread_watch_devices",
 );
 assert.equal(threadWatchEntry?.defaultView, "topology");
+assert.equal(threadWatchEntry?.defaultPhysicsProfile, "mesh-balanced");
 assert.equal(
   shouldRetryThreadWatchRepair(
     "/api/data/td-thread-watch-devices.json",
