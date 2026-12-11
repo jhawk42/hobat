@@ -125,9 +125,24 @@ def test_family_forwarding_matrix(argv, module_name, expected_argv):
             ["multicast-neighbors"],
         ),
         (
+            ["otbr-cli", "networkdiag", "multicast-nodes", "--datadir", "/tmp/td"],
+            "otbr_cli_networkdiag_topology",
+            ["--datadir", "/tmp/td", "multicast-nodes"],
+        ),
+        (
             ["otbr-cli", "networkdiag", "fetch-all"],
             "otbr_cli_networkdiag_topology",
-            ["fetch-all", "--children-fetch-fast", "--children-fetch-detail-no"],
+            ["fetch-all", "--children-fetch-fast", "--children-fetch-detail-no", "--multicast-nodes"],
+        ),
+        (
+            ["otbr-cli", "networkdiag", "fetch-all", "--multicast-nodes"],
+            "otbr_cli_networkdiag_topology",
+            ["fetch-all", "--children-fetch-fast", "--children-fetch-detail-no", "--multicast-nodes"],
+        ),
+        (
+            ["otbr-cli", "networkdiag", "fetch-all", "--no-multicast-nodes"],
+            "otbr_cli_networkdiag_topology",
+            ["fetch-all", "--children-fetch-fast", "--children-fetch-detail-no", "--no-multicast-nodes"],
         ),
     ],
 )

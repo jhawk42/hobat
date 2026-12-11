@@ -32,9 +32,228 @@ from td_const import (
     OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME,
+    OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME,
     OTBR_CLI_ROUTER_TABLE_FILENAME,
     OTBR_CLI_THREAD_NETWORK_INFO_FILENAME,
 )
+
+
+def _nodes_reply(rloc, last_byte, with_ipv6, with_eui=False, *, responder=None):
+    ext = f"00112233445566{last_byte:02x}"
+    payload = f"0008{ext}0102{rloc:04x}020100"
+    if with_ipv6:
+        payload += "0810fd000000000000000000000000000001"
+    if with_eui:
+        payload += "17088899aabbccddeeff"
+    responder = responder or f"fd00::4:{rloc:x}"
+    return (
+        f"DIAG_GET.rsp/ans from {responder}: {payload}\n"
+        f"Ext Address: {ext}\nRloc16: 0x{rloc:04x}\n"
+        "Mode:\n    RxOnWhenIdle: 0\n    DeviceType: 0\n    NetworkData: 0\n"
+        + ("IP6 Address List:\n    - fd00::1\n" if with_ipv6 else "")
+        + ("EUI64: 8899aabbccddeeff\n" if with_eui else "")
+    )
+
+
+@pytest.mark.parametrize("mode", ["responded", "empty", "mismatch"])
+def test_multicast_nodes_standalone(monkeypatch, tmp_path, caplog, mode):
+    prefix = "fdde:ad00:beef::/64"
+    group = "ff33:40:fdde:ad00:beef:0:0:1"
+    ladder = ["0 1 2 8 23", "0 1 2 8", "0 1 2"]
+    commands = []
+    output = tmp_path / OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME
+    output.write_text('[{"previous":true}]')
+    checkpoint = tmp_path / output.name.replace(".json", ".partial.json")
+
+    def exec_command(command):
+        commands.append(command)
+        if mode == "empty":
+            return "Done"
+        return {
+            ladder[0]: _nodes_reply(0x1001, 0x77, True, True) * 2,
+            ladder[1]: _nodes_reply(0x1001, 0x77, True) + _nodes_reply(0x1002, 0x78, True),
+            ladder[2]: _nodes_reply(0x1001, 0x77, False) + _nodes_reply(0x1002, 0x78, False),
+        }[command.split(maxsplit=3)[3]]
+
+    monkeypatch.setattr(networkdiag.util_network, "fetch_thread_network_info", lambda: {
+        "prefix_meshlocal": prefix,
+        "mesh_local_prefix": "fd00::/64" if mode == "mismatch" else prefix,
+    })
+    monkeypatch.setattr(networkdiag, "fetch_and_parse_router_table", lambda _: [])
+    monkeypatch.setattr(networkdiag, "_collect_primary_bbr_observation", lambda: {})
+    monkeypatch.setattr(networkdiag.util_ot_ctl, "exec_ot_ctl", exec_command)
+    monkeypatch.setattr(networkdiag.time, "sleep", lambda _: None)
+    caplog.set_level(logging.INFO)
+
+    rc = networkdiag.main(["multicast-nodes", "--datadir", str(tmp_path)])
+    if mode == "mismatch":
+        assert rc != 0
+        assert not commands
+        assert 'reason_code="prefix-mismatch"' in caplog.text
+    else:
+        assert rc == 0
+        assert commands == [f"networkdiagnostic get {group} {tlvs}" for tlvs in ladder]
+    if mode != "responded":
+        assert json.loads(output.read_text()) == [{"previous": True}]
+        assert not checkpoint.exists()
+        if mode == "empty":
+            assert 'final="retained_previous"' in caplog.text
+        return
+    rows = json.loads(output.read_text())
+    assert len(rows) == 2
+    by_rloc = {row["rloc16"]: row for row in rows}
+    assert by_rloc["0x1001"]["eui"] == "8899aabbccddeeff"
+    assert by_rloc["0x1002"]["eui"] is None
+    for row in rows:
+        assert row["ipv6Addresses"] == ["fd00::1"]
+        assert row["multicastGroup"] == group
+        assert row["groupKind"] == "all-thread-nodes"
+        assert row["meshLocalPrefix"] == prefix
+        assert row["tlvLadder"] == ladder
+        assert row["coverage"] == "observed-responders-only"
+        assert row["tlvRequestValues"] == "0 1 2 8 23"
+    assert len(json.loads(checkpoint.read_text())) == 2
+
+
+@pytest.mark.parametrize(
+    "mode", ["default", "opt-out", "hybrid", "unresolved", "detail", "fallback"]
+)
+def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tmp_path, mode):
+    prefix = "fd00::/64"
+    group = "ff33:40:fd00:0:0:0:0:1"
+    commands = []
+    execution_order = []
+    parent = "0x1000"
+
+    def routers(_, topology_map, extaddr_to_rloc, *args, **kwargs):
+        topology_map[parent] = {
+            "rloc16": parent, "extaddr": "0011223344556670",
+            "children": [{"rloc16": "0x1001"}, {"rloc16": "0x1002"}],
+        }
+        extaddr_to_rloc["0011223344556670"] = parent
+        return [], [parent], {}
+
+    def exec_command(command):
+        commands.append(command)
+        execution_order.append(command)
+        _, _, target, tlvs = command.split(maxsplit=3)
+        if target == "ff03::1":
+            if mode == "fallback" and tlvs == "0 1 2 8":
+                return _nodes_reply(0x1000, 0x70, True)
+            return "Done"
+        if target == group:
+            if mode == "fallback":
+                return "Done"
+            return {
+                "0 1 2 8 23": "Done",
+                "0 1 2 8": _nodes_reply(0x1000, 0x70, True) + _nodes_reply(0x1001, 0x77, True),
+                "0 1 2": _nodes_reply(0x1002, 0x78, False),
+            }[tlvs]
+        rloc = int(target.rsplit(":", 1)[1], 16)
+        return _nodes_reply(
+            rloc, {0x1000: 0x70, 0x1001: 0x77, 0x1002: 0x78}[rloc], True, responder=target,
+        )
+
+    monkeypatch.setattr(networkdiag, "fetch_network_diag_topology_router_table", routers)
+    monkeypatch.setattr(networkdiag, "fetch_network_diag_topology_meshdiag_topology", lambda *a, **k: [])
+    monkeypatch.setattr(networkdiag, "fetch_network_diag_topology_ipv6_addresses", lambda _: {})
+    monkeypatch.setattr(networkdiag, "_collect_primary_bbr_observation", lambda: {})
+    resolve_group = networkdiag.util_network.resolve_all_thread_nodes_group
+
+    def track_group_resolution(info):
+        execution_order.append("resolve-ff33")
+        return resolve_group(info)
+
+    monkeypatch.setattr(
+        networkdiag.util_network, "resolve_all_thread_nodes_group",
+        track_group_resolution,
+    )
+    monkeypatch.setattr(networkdiag.util_ot_ctl, "exec_ot_ctl", exec_command)
+    monkeypatch.setattr(networkdiag.time, "sleep", lambda _: None)
+    caplog.set_level(logging.INFO)
+
+    info = {
+        "prefix_meshlocal": prefix,
+        "mesh_local_prefix": "fd01::/64" if mode == "unresolved" else prefix,
+        "prefix_meshlocal_ipv6addr_prefix": "fd00::",
+    }
+    if mode in {"default", "opt-out"}:
+        monkeypatch.setattr(networkdiag.util_network, "fetch_thread_network_info", lambda: info)
+        opts = ["--no-multicast-nodes"] if mode == "opt-out" else []
+        assert networkdiag.main(["fetch-all", *opts, "--datadir", str(tmp_path)]) == 0
+    else:
+        networkdiag.fetch_network_diag_topology(
+            {}, info, td_data_dir=tmp_path, multicast_nodes=True,
+            child_fetch_detail_mode_default=mode == "detail",
+        )
+    detailed = "0 1 2 23 8 4 6 24 25 26 27 28 5 16 9 34"
+    multicast_enabled = mode in {"default", "hybrid", "detail", "fallback"}
+    hybrid = mode in {"default", "hybrid", "detail"}
+    if multicast_enabled or mode == "unresolved":
+        assert execution_order[0] == "resolve-ff33"
+    else:
+        assert execution_order == commands
+    ff03_ladder = (
+        [detailed, "0 1 2 28"]
+        if multicast_enabled
+        else [detailed, "0 1 2 8", "0 1 2 28", "0 1 2"]
+    )
+    expected = [
+        f"networkdiagnostic get ff03::1 {tlvs}" for tlvs in ff03_ladder
+    ]
+    if multicast_enabled:
+        expected += [f"networkdiagnostic get {group} {tlvs}"
+                     for tlvs in ["0 1 2 8 23", "0 1 2 8", "0 1 2"]]
+    if mode == "fallback":
+        expected += ["networkdiagnostic get ff03::1 0 1 2 8",
+                     "networkdiagnostic get ff03::1 0 1 2"]
+        assert "ff03_fallback_ran=true" in caplog.text
+        assert "ff03_tlv_ladder=" in caplog.text
+        assert "ff03_fallback_ran" in caplog.text
+        assert "retrying ff03 levels 480 and 460" in caplog.text
+        ff03_snapshot = json.loads(
+            (tmp_path / OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME).read_text()
+        )
+        assert any(row["rloc16"] == "0x1000" for row in ff03_snapshot)
+    if hybrid:
+        assert "multicast_fast_skips=1" in caplog.text
+        assert "multicast_nodes_responders=3" in caplog.text
+    elif mode == "fallback":
+        assert "multicast_nodes_responders=0" in caplog.text
+        assert "ff03_fallback_ran=true" in caplog.text
+        assert "ff03_fallback_responders=1" in caplog.text
+    summaries = [
+        record.getMessage() for record in caplog.records
+        if 'event="collector_summary"' in record.getMessage()
+        and 'command="networkdiag fetch-all"' in record.getMessage()
+        and 'stage="multicast-network"' in record.getMessage()
+    ]
+    expected_logged_ladder = ff03_ladder + (
+        ["0 1 2 8", "0 1 2"] if mode == "fallback" else []
+    )
+    expected_ladder = json.dumps(expected_logged_ladder, separators=(",", ":"))
+    assert f"ff03_tlv_ladder={expected_ladder}" in summaries[-1]
+    if mode != "fallback":
+        expected += [f"networkdiagnostic get fd00::1000 {detailed}"]
+    if not multicast_enabled:
+        expected += ["networkdiagnostic get fd00::1001 0 1 2 8 23"]
+    if mode == "detail":
+        assert commands[len(expected)].startswith("networkdiagnostic get fd00::1001 ")
+        assert not any(command == "networkdiagnostic get fd00::1001 0 1 2 8 23" for command in commands)
+        assert commands[:len(expected)] == expected
+        assert "networkdiagnostic get fd00::1002 0 1 2 8 23" in commands
+    else:
+        expected_children = (
+            ["networkdiagnostic get fd00::1002 0 1 2 8 23"]
+            if mode != "fallback"
+            else ["networkdiagnostic get fd00::1001 0 1 2 8 23",
+                  "networkdiagnostic get fd00::1002 0 1 2 8 23"]
+        )
+        assert commands == expected + expected_children
+    assert (tmp_path / OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME).exists() == hybrid
+    if mode == "unresolved":
+        assert "multicast_nodes_ran=false" in caplog.text
+        assert 'reason_code="prefix-mismatch"' in caplog.text
 
 
 @dataclass(frozen=True)
@@ -733,9 +952,10 @@ def test_networkdiag_fetch_all_persists_internal_collections_before_return(
         checkpoint_filepath=None,
         final_output_path=None,
         collection_context=None,
+        attempt_levels=networkdiag.MULTICAST_NETWORK_ATTEMPT_LEVELS,
     ):
         internal_calls.append(
-            ("multicast", checkpoint_filepath, final_output_path)
+            ("multicast", checkpoint_filepath, final_output_path, attempt_levels)
         )
         return {}
 
@@ -768,6 +988,7 @@ def test_networkdiag_fetch_all_persists_internal_collections_before_return(
             "multicast",
             None,
             tmp_path / OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME,
+            networkdiag.MULTICAST_NETWORK_ATTEMPT_LEVELS,
         ),
     ]
 

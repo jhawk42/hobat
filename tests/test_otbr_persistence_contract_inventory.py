@@ -46,6 +46,7 @@ COMMAND_CONTRACTS = (
     PersistenceContract("otbr-cli networkdiag fetch-all", AUTOMATIC_JSON, "fetch_network_diag_topology"),
     PersistenceContract("otbr-cli networkdiag multicast-network", AUTOMATIC_JSON, "fetch_network_diag_topology_multicast_network"),
     PersistenceContract("otbr-cli networkdiag multicast-neighbors", AUTOMATIC_JSON, "fetch_network_diag_topology_multicast_neighbors"),
+    PersistenceContract("otbr-cli networkdiag multicast-nodes", AUTOMATIC_JSON, "fetch_network_diag_topology_multicast_nodes"),
     PersistenceContract("otbr-cli topology", COMPOSITE, "td_cli._dispatch_otbr_cli"),
     PersistenceContract("otbr-restapi download", ALREADY_OWNED, "download helpers"),
     PersistenceContract("otbr-restapi node get", EXPLICIT_JSON, "dispatch_node"),
@@ -90,7 +91,7 @@ def test_every_inventory_row_has_a_persistence_classification(contract):
 
 def test_inventory_has_every_approved_command_once():
     commands = [contract.command for contract in COMMAND_CONTRACTS]
-    assert len(commands) == 36
+    assert len(commands) == 37
     assert len(set(commands)) == len(commands)
 
 

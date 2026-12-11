@@ -142,7 +142,7 @@ class TDCLIDataDirForwardingTests(unittest.TestCase):
         # CLI now expands with explicit fetch mode flags
         module_main.assert_called_once_with([
             "--datadir", "/tmp/td-data", "fetch-all", "-cno",
-            "--children-fetch-fast", "--children-fetch-detail-no"
+            "--children-fetch-fast", "--children-fetch-detail-no", "--multicast-nodes"
         ])
 
     def test_webserver_main_accepts_datadir(self) -> None:

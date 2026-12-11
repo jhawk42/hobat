@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import logging
 from unittest.mock import Mock
@@ -9,6 +10,30 @@ import pytest
 import util_network
 import util_ot_ctl
 from td_json_key_normalizer import canonical_camel_key, convert_keys_to_camel_case
+
+
+def test_all_thread_nodes_group_verifies_equivalent_prefixes():
+    assert util_network.resolve_all_thread_nodes_group({
+        "prefix_meshlocal": "fdde:ad00:beef:0::/64",
+        "mesh_local_prefix": "FDDE:AD00:BEEF::/64",
+    }) == "ff33:40:fdde:ad00:beef:0:0:1"
+
+
+@pytest.mark.parametrize("prefix", ["fd00::/48", "broken", "fd00::1/64", "fd00::", "fd00::%eth0/64"])
+def test_all_thread_nodes_group_rejects_invalid_prefix(prefix):
+    with pytest.raises(util_network.PrefixFetchError, match="valid mesh-local /64"):
+        util_network.build_all_thread_nodes_group(prefix)
+
+
+@pytest.mark.parametrize(("info", "reason"), [
+    ({"prefix_meshlocal": "fd00::/64", "mesh_local_prefix": "fd01::/64"}, "prefix-mismatch"),
+    ({"prefix_meshlocal": "fd00::/64"}, "group-unresolved"),
+    ({"mesh_local_prefix": "fd00::/64"}, "group-unresolved"),
+])
+def test_all_thread_nodes_group_requires_both_prefix_sources(info, reason):
+    with pytest.raises(util_network.PrefixFetchError) as error:
+        util_network.resolve_all_thread_nodes_group(info)
+    assert error.value.reason_code == reason
 
 
 def test_key_normalizer_applies_explicit_and_recursive_rules_without_mutation() -> None:
@@ -258,18 +283,34 @@ def test_network_helpers_reject_invalid_or_ambiguous_child_rloc_derivation() -> 
 
 def test_ot_ctl_dispatch_selects_container_command_and_timeout(monkeypatch) -> None:
     completed = subprocess.CompletedProcess([], 0, stdout=" response\n", stderr="")
-    run = Mock(return_value=completed)
+    stdin_open = []
+
+    def run(command, **kwargs):
+        # Stdin must still be open (no EOF) while docker exec runs.
+        stdin_open.append(os.fstat(kwargs.pop("stdin")) is not None)
+        assert command == ["docker", "exec", "-i", "otbr-test", "sh", "-c", "ot-ctl state"]
+        assert kwargs == {
+            "capture_output": True, "text": True, "check": True, "timeout": 9,
+        }
+        return completed
+
     monkeypatch.setattr(util_ot_ctl.subprocess, "run", run)
     monkeypatch.setenv(util_ot_ctl.TD_OT_CTL_TIMEOUT_ENV, "9")
+    closed = []
+    real_close = os.close
+    monkeypatch.setattr(util_ot_ctl.os, "close", lambda fd: (closed.append(fd), real_close(fd)))
 
     assert util_ot_ctl.exec_ot_ctl_dispatch("state", "otbr-test") == "response"
-    run.assert_called_once_with(
-        ["docker", "exec", "-i", "otbr-test", "sh", "-c", "ot-ctl state"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=9,
-    )
+    assert stdin_open == [True]
+    assert len(closed) == 2
+
+
+def test_ot_ctl_dispatch_local_mode_does_not_redirect_stdin(monkeypatch) -> None:
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="Done\n", stderr=""))
+    monkeypatch.setattr(util_ot_ctl.subprocess, "run", run)
+
+    assert util_ot_ctl.exec_ot_ctl_dispatch("state", None) == "Done"
+    assert "stdin" not in run.call_args.kwargs
 
 
 def test_ot_ctl_dispatch_reports_timeout_and_command_failure(monkeypatch) -> None:
@@ -326,9 +367,17 @@ def test_ot_ctl_dispatch_reports_zero_exit_stderr_without_changing_stdout(
     run.assert_called_once()
 
 
-@pytest.mark.parametrize("stdout", ["router\nDone\n", ""])
+@pytest.mark.parametrize(
+    ("stdout", "terminated"),
+    [
+        ("router\nDone\n", "true"),
+        ("", "false"),
+        ("DIAG_GET.rsp/ans from fd00::1: 0008\n", "false"),
+        ("Error 7: InvalidArgs\n", "true"),
+    ],
+)
 def test_ot_ctl_dispatch_reports_empty_stdout_and_elapsed_without_stderr(
-    monkeypatch, caplog, stdout
+    monkeypatch, caplog, stdout, terminated
 ):
     monkeypatch.setattr(
         util_ot_ctl.subprocess, "run",
@@ -341,7 +390,8 @@ def test_ot_ctl_dispatch_reports_empty_stdout_and_elapsed_without_stderr(
     assert util_ot_ctl.exec_ot_ctl_dispatch("state", "otbr-test") == stdout.strip()
 
     record, = [r for r in caplog.records if 'event="transport_end"' in r.getMessage()]
-    assert record.levelno == (logging.INFO if stdout else logging.WARNING)
+    assert record.levelno == (logging.INFO if terminated == "true" else logging.WARNING)
+    assert f'terminated={terminated}' in record.getMessage()
     assert 'mode="docker"' in record.getMessage()
     assert 'elapsed_s=0.25' in record.getMessage()
     assert 'stderr_bytes=0' in record.getMessage()

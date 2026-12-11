@@ -22,6 +22,7 @@ EXPECTED_JSON_FILENAMES = {
     "OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME": "td-otbr-cli-networkdiag-fetch-all.json",
     "OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME": "td-otbr-cli-networkdiag-multicast-network.json",
     "OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME": "td-otbr-cli-networkdiag-multicast-neighbors.json",
+    "OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME": "td-otbr-cli-networkdiag-multicast-nodes.json",
     "OTBR_RESTAPI_DATASET_ACTIVE_FILENAME": "td-otbr-restapi-dataset-active.json",
     "OTBR_RESTAPI_DEVICES_FILENAME": "td-otbr-restapi-devices.json",
     "OTBR_RESTAPI_DEVICES_LIST_FILENAME": "td-otbr-restapi-devices-list.json",

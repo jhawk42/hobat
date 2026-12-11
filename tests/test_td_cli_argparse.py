@@ -402,6 +402,7 @@ class TestOtbrCliParser(unittest.TestCase):
         self.assertEqual(args.networkdiag_command, "fetch-all")
         self.assertTrue(args.expand_children)
         self.assertFalse(args.children_ping_fallback)
+        self.assertIs(args.multicast_nodes, True)
 
     def test_networkdiag_topology_children_no(self):
         args = _parse(["otbr-cli", "networkdiag",
@@ -421,6 +422,19 @@ class TestOtbrCliParser(unittest.TestCase):
         self.assertEqual(args.cli_command, "networkdiag")
         self.assertEqual(args.networkdiag_command,
                          "multicast-neighbors")
+
+    def test_networkdiag_multicast_nodes(self):
+        args = _parse(["otbr-cli", "networkdiag", "multicast-nodes", "--datadir", "/tmp/hobat"])
+        self.assertEqual(args.networkdiag_command, "multicast-nodes")
+        self.assertEqual(args.datadir, "/tmp/hobat")
+        args = _parse(["otbr-cli", "networkdiag", "fetch-all", "--multicast-nodes"])
+        self.assertIs(args.multicast_nodes, True)
+
+    def test_networkdiag_multicast_nodes_opt_out(self):
+        argv = ["otbr-cli", "networkdiag", "fetch-all", "--no-multicast-nodes"]
+        self.assertIs(_parse(argv).multicast_nodes, False)
+        with self.assertRaises(SystemExit):
+            _parse([*argv, "--multicast-nodes"])
 
     def test_networkdiag_old_topology_command_no_longer_valid(self):
         with self.assertRaises(SystemExit):
@@ -522,6 +536,7 @@ class TestDispatchOtbrCli(unittest.TestCase):
                 "-cno",
                 "--children-fetch-fast",
                 "--children-fetch-detail-no",
+                "--multicast-nodes",
             ]
         )
         self.assertEqual(rc, 0)

@@ -94,12 +94,18 @@ events do not change this legacy status line.
   Empty output or `Done` alone remains an error, not a cached-prefix fallback.
 - OTBR CLI subprocesses emit `transport_end` with process state/exit, monotonic
   elapsed seconds, captured stdout/stderr byte lengths (UTF-8 for decoded
-  text), `stdout_empty`, `stderr_present` and redacted, escaped stderr.
-  Arguments and stdout bodies are not included in this event. Unavailable
-  captures and exit codes remain `null`, not invented zeros. Zero exit with
-  stderr or blank stdout is logged at WARNING; ordinary returns use INFO and
-  subprocess failures/timeouts use ERROR. `state="returned"` describes the
-  local process, not valid diagnostic data. Existing return values are unchanged.
+  text), `stdout_empty`, `terminated`, `stderr_present` and redacted, escaped
+  stderr. `terminated` is true when returned stdout ends with `Done` or
+  `Error `; false means the CLI session closed early and output may be
+  truncated. Arguments and stdout bodies are not included in this event.
+  Unavailable captures and exit codes remain `null`, not invented zeros. Zero
+  exit with stderr, blank stdout or `terminated=false` is logged at WARNING;
+  ordinary returns use INFO and subprocess failures/timeouts use ERROR.
+  `state="returned"` describes the local process, not valid diagnostic data.
+  Existing return values are unchanged. In Docker mode, `docker exec -i` stdin
+  is held open until the command exits, because socket proxies such as the
+  devcontainer's socat bridge drop output after 0.5 s of silence once stdin
+  reaches EOF.
 - `target_outcome` uses logging-only vocabulary version 1. Request status,
   requested-data coverage, table class, response evidence and recovery are
   independent. Unknown source statuses become `other` with diagnostics; their
@@ -1132,18 +1138,53 @@ positional arguments:
 ### `otbr-cli networkdiag`
 
 ```
-usage: td_cli otbr-cli networkdiag [-h] {fetch-all,multicast-network,multicast-neighbors} ...
+usage: td_cli otbr-cli networkdiag [-h] {fetch-all,multicast-network,multicast-neighbors,multicast-nodes} ...
 
 positional arguments:
-  {fetch-all,multicast-network,multicast-neighbors}
+  {fetch-all,multicast-network,multicast-neighbors,multicast-nodes}
     fetch-all       Scan and poll networkdiag topology (unicast, router-by-router)
     multicast-network
                         Scan networkdiag topology via multicast to all Thread devices (ff03::1)
     multicast-neighbors
                         Scan networkdiag topology via multicast to one-hop neighbors (ff02::1)
+    multicast-nodes     Query the verified All Thread Nodes multicast group (ff33)
 ```
 
+### `otbr-cli networkdiag multicast-nodes`
+
+Run `td_cli otbr-cli networkdiag multicast-nodes [--datadir DIR]` to query
+`ff33:40:<mesh-local-prefix>::1`. Hobat derives the group from the current
+`prefix meshlocal` `/64` and verifies it against `dataset active`. If it
+cannot verify both prefixes, it exits nonzero without sending a diagnostic
+query or falling back to `ff03::1`.
+
+The three requests use TLVs `0 1 2 8 23`, `0 1 2 8`, then `0 1 2`. The
+collector saves `td-otbr-cli-networkdiag-multicast-nodes.json` atomically;
+an empty result leaves any existing final snapshot in place. Each row carries
+the group, prefix, TLV ladder, and `coverage: observed-responders-only`.
+Parents can buffer queries for sleepy end devices, but multicast does not wake
+them. A sleepy device may poll after the response window closes, so a missing
+reply is not proof that the device is offline or that the snapshot is complete.
+
 ### `otbr-cli networkdiag fetch-all`
+
+`fetch-all` attempts the verified `ff33` stage by default after `ff03::1`
+multicast and before router detail. `--multicast-nodes` explicitly enables
+that behavior; `--no-multicast-nodes` skips `ff33` and keeps the full
+`ff03::1` ladder. The flags are mutually exclusive. The daily scheduler,
+dashboard refresh, and composite `otbr-cli topology` command use the same
+default for their `fetch-all` step.
+
+When `ff33` is enabled and the group is verified, `ff03::1`
+uses levels 500 and 470, followed by `ff33` levels 485, 480, and 460. If the
+normal `fetch-all` network-info preflight succeeds but the `ff33` group
+cannot be verified, the `ff33` stage is skipped and `ff03::1` keeps its full
+500, 480, 470, and 460 ladder. An `ff33` reply alone
+does not suppress router detail, but complete child replies can satisfy the
+existing fast coverage rule. If all `ff33` levels return no parsed responders,
+`ff03::1` retries levels 480 and 460 before continuing, and the saved `ff03`
+snapshot contains results from both passes. Any parsed `ff33` responder skips
+that fallback, even if other nodes did not reply.
 
 Default fast mode runs `175, 170, 155, 150`. Level 175 requests TLVs
 `0 1 2 8 23` (including IPv6 addresses and EUI64); level 155 requests
@@ -1157,11 +1198,14 @@ the health roster.
 
 ```
 usage: td_cli otbr-cli networkdiag fetch-all [-h] [-c | -cno]
+                                            [--multicast-nodes | --no-multicast-nodes]
 
 options:
   -h, --help           show this help message and exit
   -c, --children       Expand and include child nodes in the topology map (default)
   -cno, --children-no  Do not expand child nodes in the topology map
+  --multicast-nodes    Also query the verified All Thread Nodes multicast group (ff33; default)
+  --no-multicast-nodes Skip the All Thread Nodes multicast stage
 ```
 
 ### `mdns`

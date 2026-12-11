@@ -46,6 +46,7 @@ DIAGNOSTIC_TLV_CONTROL_TYPES = frozenset({32, 33})
 # ROUTER TLVs - includes childtable
 TLV_VALUES_DETAILED = "0 1 2 23 8 4 6 24 25 26 27 28 5 16 9 34"
 TLV_VALUES_MEDIUM = "0 1 2 8 16 9"
+TLV_VALUES_BASIC_8_23 = "0 1 2 8 23"
 TLV_VALUES_BASIC_8 = "0 1 2 8"
 TLV_VALUES_BASIC_28 = "0 1 2 28"
 TLV_VALUES_BASIC_2 = "0 1 2"
@@ -138,6 +139,8 @@ def get_tlv_values_for_detail_level(tlv_detail_level: int) -> str:
             return TLV_VALUES_DETAILED
         case 490:
             return TLV_VALUES_MEDIUM
+        case 485:
+            return TLV_VALUES_BASIC_8_23
         case 480:
             return TLV_VALUES_BASIC_8
         case 470:

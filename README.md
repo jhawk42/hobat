@@ -150,9 +150,12 @@ PYTHONPATH=src python3 -m td_cli --help
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli router-table
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli meshdiag topology
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli networkdiag multicast-network
+PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli networkdiag multicast-nodes
 
-# Detailed OTBR CLI collection; may take minutes and reach sleepy devices
+# Detailed OTBR CLI collection; includes verified ff33 multicast by default
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli networkdiag fetch-all
+PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli networkdiag fetch-all \
+  --no-multicast-nodes
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli networkdiag fetch-all \
   --children-ping-fallback
 PYTHONPATH=src python3 -m td_cli --datadir ./data otbr-cli meshdiag routerneighbortable
@@ -208,6 +211,9 @@ link-local targets and zone identifiers require a later interface-aware design;
 this command does not resolve names or change cached snapshots.
 
 `otbr-cli topology` runs the complete CLI collection sequence.
+[`networkdiag multicast-nodes`](doc/help_td_cli.md#otbr-cli-networkdiag-multicast-nodes)
+uses the current mesh-local prefix to query `ff33`. Sleepy devices may miss
+the response window, so the snapshot shows observed responders only.
 See [Collection and Diagnostic Policies](doc/help_operator.md#collection-and-diagnostic-policies)
 for collection costs, dataset configuration, diagnostic profiles, and fallback
 behavior.

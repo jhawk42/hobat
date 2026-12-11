@@ -15,6 +15,44 @@ THREAD_RLOC16_ADDRESS_PREFIX = ":0:ff:fe00:"
 class PrefixFetchError(ValueError):
     """Raised when ot-ctl does not return a valid IPv6 prefix."""
 
+    def __init__(self, message: str, *, reason_code: str = "group-unresolved"):
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _parse_mesh_local_network(value: object, source: str) -> ipaddress.IPv6Network:
+    try:
+        if not isinstance(value, str) or not value or "%" in value:
+            raise ValueError("missing or invalid prefix")
+        network = ipaddress.IPv6Network(value, strict=True)
+        if network.prefixlen != 64:
+            raise ValueError("expected /64")
+    except ValueError as exc:
+        raise PrefixFetchError(f"{source} did not provide a valid mesh-local /64") from exc
+    return network
+
+
+def build_all_thread_nodes_group(mesh_local_prefix: str) -> str:
+    network = _parse_mesh_local_network(mesh_local_prefix, "prefix meshlocal")
+    address = ipaddress.IPv6Address(
+        b"\xff\x33\x00\x40" + network.network_address.packed[:8] + b"\x00\x00\x00\x01"
+    )
+    # The fixed header encodes the TMF realm-local scope and the P and T flags.
+    if not address.is_multicast or address.packed[:4] != b"\xff\x33\x00\x40":
+        raise PrefixFetchError("Derived group is not an All Thread Nodes multicast address")
+    return ":".join(f"{int(word, 16):x}" for word in address.exploded.split(":"))
+
+
+def resolve_all_thread_nodes_group(thread_network_info: Mapping[str, object]) -> str:
+    prefix = _parse_mesh_local_network(thread_network_info.get("prefix_meshlocal"), "prefix meshlocal")
+    active = _parse_mesh_local_network(thread_network_info.get("mesh_local_prefix"), "active dataset")
+    if prefix != active:
+        raise PrefixFetchError(
+            "Mesh-local prefixes from prefix meshlocal and active dataset disagree",
+            reason_code="prefix-mismatch",
+        )
+    return build_all_thread_nodes_group(str(prefix))
+
 
 class DatasetFetchError(ValueError):
     """Raised when ot-ctl does not return usable active-dataset fields."""

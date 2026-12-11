@@ -18,6 +18,7 @@ from td_const import (
     OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME,
+    OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME,
     OTBR_CLI_ROUTER_TABLE_FILENAME,
     TD_DATA_DIR_ARG_HELP,
     TD_THREAD_MULTICAST_ADDRESSES_LINK_LOCAL_ALL_FTDS_AND_MEDS,
@@ -91,6 +92,11 @@ from otbr_cli_networkdiag_parsers import (
 from otbr_cli_meshdiag_topology import (
     get_meshdiag_topology
 )
+
+MULTICAST_NETWORK_ATTEMPT_LEVELS = (500, 480, 470, 460)
+MULTICAST_NETWORK_HYBRID_ATTEMPT_LEVELS = (500, 470)
+MULTICAST_NETWORK_HYBRID_FALLBACK_ATTEMPT_LEVELS = (480, 460)
+MULTICAST_NODES_ATTEMPT_LEVELS = (485, 480, 460)
 
 
 def fetch_network_diag_for_device(
@@ -405,7 +411,7 @@ def _refresh_record_tlv_summaries(
         is_multicast_history_request = (
             request.get("query_target_rloc16") is None
             and request.get("capture_stage") in {
-                "multicast", "multicast-network", "multicast-neighbors"
+                "multicast", "multicast-network", "multicast-neighbors", "multicast-nodes"
             }
             and (
                 request_stage == "multicast-network"
@@ -522,6 +528,8 @@ def fetch_network_diag_multicast(
     checkpoint_filepath: str | None = None,
     collection_context: dict | None = None,
     capture_stage: str = "multicast",
+    attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
+    snapshot_metadata: dict | None = None,
 ) -> dict:
     """
     Queries network diagnostic data via multicast with retry and merge strategy.
@@ -558,7 +566,6 @@ def fetch_network_diag_multicast(
         else None
     )
 
-    attempt_levels = (500, 480, 470, 460)
     attempts_max = len(attempt_levels)
     delay_start = 0.1  # between retries 0.10 0.20 0.50 1.0 1.5 1.75 2.0 seconds
     consolidated = {}  # Keyed by extaddr during collection
@@ -669,6 +676,7 @@ def fetch_network_diag_multicast(
                 checkpoint=True,
                 include_otbr_role_evidence=capture_stage == "multicast-network",
                 stage="multicast",
+                snapshot_metadata=snapshot_metadata,
             )
 
         # Sleep before next retry (but not after the last retry)
@@ -700,6 +708,7 @@ def fetch_network_diag_topology_multicast_network(
     checkpoint_filepath: str | None = None,
     final_output_path: str | None = None,
     collection_context: dict | None = None,
+    attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
 ) -> dict:
     """
     Queries network diagnostic data via multicast to all Thread devices in the mesh (ff03::1).
@@ -725,6 +734,7 @@ def fetch_network_diag_topology_multicast_network(
         checkpoint_filepath=checkpoint_filepath,
         collection_context=collection_context,
         capture_stage="multicast-network",
+        attempt_levels=attempt_levels,
     )
     if checkpoint_filepath is not None:
         save_topology_to_json_file(
@@ -795,6 +805,84 @@ def fetch_network_diag_topology_multicast_neighbors(
             command="networkdiag multicast-neighbors", stage="final",
             records=len(result), final="not_requested",
         )
+    return result
+
+
+def _resolve_multicast_nodes_group(info: dict) -> str:
+    started = time.monotonic()
+    command = "networkdiag multicast-nodes"
+    log_event("step_start", source="otbr-cli", command=command,
+              stage="preflight", step="resolve-group", current=1, total=1)
+    try:
+        group = util_network.resolve_all_thread_nodes_group(info)
+    except util_network.PrefixFetchError as exc:
+        log_event("step_end", source="otbr-cli", command=command,
+                  stage="preflight", step="resolve-group", current=1, total=1,
+                  state="raised", elapsed_s=time.monotonic() - started,
+                  reason_code=exc.reason_code, error_type=type(exc).__name__)
+        raise
+    log_event("step_end", source="otbr-cli", command=command,
+              stage="preflight", step="resolve-group", current=1, total=1,
+              state="returned", elapsed_s=time.monotonic() - started, group=group)
+    return group
+
+
+def fetch_network_diag_topology_multicast_nodes(
+    extaddr_map: dict | None = None,
+    thread_network_info: dict | None = None,
+    router_table_by_router_id: dict | None = None,
+    primary_bbr_observation: dict | None = None,
+    checkpoint_filepath: str | None = None,
+    final_output_path: str | None = None,
+    collection_context: dict | None = None,
+) -> dict:
+    """Collect observed responders from the verified All Thread Nodes group."""
+    info = thread_network_info if thread_network_info is not None else {}
+    group = _resolve_multicast_nodes_group(info)
+    return _collect_multicast_nodes(
+        group, info, extaddr_map, router_table_by_router_id, primary_bbr_observation,
+        checkpoint_filepath, final_output_path, collection_context,
+    )
+
+
+def _collect_multicast_nodes(
+    group: str,
+    info: dict,
+    extaddr_map: dict | None,
+    router_table_by_router_id: dict | None,
+    primary_bbr_observation: dict | None,
+    checkpoint_filepath: str | None,
+    final_output_path: str | None,
+    collection_context: dict | None,
+) -> dict:
+    metadata = {
+        "multicastGroup": group,
+        "groupKind": "all-thread-nodes",
+        "meshLocalPrefix": str(ipaddress.IPv6Network(info["prefix_meshlocal"])),
+        "tlvLadder": [get_tlv_values_for_detail_level(level) for level in MULTICAST_NODES_ATTEMPT_LEVELS],
+        "coverage": "observed-responders-only",
+    }
+    if primary_bbr_observation is None:
+        primary_bbr_observation = _collect_primary_bbr_observation()
+    result = fetch_network_diag_multicast(
+        multicast_addr=group,
+        extaddr_map=extaddr_map,
+        thread_network_info=info,
+        router_table_by_router_id=router_table_by_router_id,
+        primary_bbr_observation=primary_bbr_observation,
+        checkpoint_filepath=checkpoint_filepath,
+        collection_context=collection_context,
+        capture_stage="multicast-nodes",
+        attempt_levels=MULTICAST_NODES_ATTEMPT_LEVELS,
+        snapshot_metadata=metadata,
+    )
+    if final_output_path is not None:
+        save_topology_to_json_file(
+            result, final_output_path, snapshot_metadata=metadata,
+        )
+    else:
+        log_event("collector_summary", source="otbr-cli", command="networkdiag multicast-nodes",
+                  stage="final", records=len(result), final="not_requested")
     return result
 
 
@@ -1264,6 +1352,7 @@ def fetch_network_diag_topology_multicast(
     checkpoint_filepath: str | None,
     final_output_path: str | os.PathLike | None = None,
     collection_context: dict | None = None,
+    attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
 ) -> dict:
     """Fetches, atomically persists, and merges multicast topology data.
 
@@ -1277,6 +1366,7 @@ def fetch_network_diag_topology_multicast(
         primary_bbr_observation,
         final_output_path=final_output_path,
         collection_context=collection_context,
+        attempt_levels=attempt_levels,
     )
 
     if network_topology_map_multicast:
@@ -1378,6 +1468,13 @@ def fetch_network_diag_topology_detail_routers(
                         "tlv_response_history",
                         network_topology_node.get("tlvResponseHistory"),
                     )
+                    if isinstance(history, list):
+                        history = [
+                            observation for observation in history
+                            if isinstance(observation, dict)
+                            and observation.get("capture_stage", observation.get("captureStage"))
+                            != "multicast-nodes"
+                        ]
                     response_values = summarize_tlv_response_values(history)
                     response_ids = (
                         response_values.split()
@@ -2084,14 +2181,14 @@ def fetch_network_diag_topology_expand_children(
     child_fetch_detail_mode_default: bool = False,
     children_ping_fallback: bool = False,
     collection_context: dict | None = None,
-) -> None:
+) -> int:
     """Expands child-node diagnostics and merges child records into the topology map."""
     if not expand_children:
         log_event(
             "stage_skip", source="otbr-cli", command="networkdiag fetch-all",
             stage="child", reason="disabled",
         )
-        return
+        return 0
     if collection_context is None:
         collection_context = create_diagnostic_collection_context()
 
@@ -2107,6 +2204,7 @@ def fetch_network_diag_topology_expand_children(
     policy_views: dict[str, list[CollectionOutcome]] = {
         policy.mode: [] for policy in policies
     }
+    multicast_fast_skips = 0
     for current, target in enumerate(targets, 1):
         started_at = time.monotonic()
         final_outcome = None
@@ -2149,6 +2247,13 @@ def fetch_network_diag_topology_expand_children(
             )
             final_outcome = outcome
             policy_outcomes.append(outcome)
+            if policy.mode == "fast" and outcome.terminal_reason == "already-satisfied":
+                history = prior_state.get("tlv_response_history") or []
+                multicast_fast_skips += any(
+                    isinstance(observation, dict)
+                    and observation.get("capture_stage") in {"multicast-network", "multicast-nodes"}
+                    for observation in history
+                )
             policy_views[policy.mode].append(replace(
                 child_fetch_outcome_view(outcome), stage=f"child.{policy.mode}",
             ))
@@ -2291,6 +2396,7 @@ def fetch_network_diag_topology_expand_children(
     _log_networkdiag_views(views, "child")
     for mode, population in policy_views.items():
         _log_networkdiag_views(population, f"child.{mode}")
+    return multicast_fast_skips
 
 
 def fetch_network_diag_topology(
@@ -2304,6 +2410,8 @@ def fetch_network_diag_topology(
     checkpoint_filepath=None,
     final_output_path=None,
     collection_context: dict | None = None,
+    *,
+    multicast_nodes: bool = False,
 ):
     """Maps the full network topology and returns a Python dictionary.
 
@@ -2388,8 +2496,30 @@ def fetch_network_diag_topology(
     ipv6_addresses = fetch_network_diag_topology_ipv6_addresses(
         meshdiag_topology_data)
 
+    # Resolve ff33 first so its opt-in hybrid can safely trim the ff03 ladder.
+    nodes_summary = {}
+    multicast_nodes_group = None
+    multicast_network_attempt_levels = MULTICAST_NETWORK_ATTEMPT_LEVELS
+    ff03_fallback_ran = False
+    if multicast_nodes:
+        nodes_summary = {
+            "multicast_nodes_ran": False, "multicast_nodes_group": None,
+            "multicast_nodes_responders": 0,
+            "ff03_fallback_ran": False,
+            "ff03_fallback_responders": 0,
+        }
+        info = thread_network_info if thread_network_info is not None else {}
+        try:
+            multicast_nodes_group = _resolve_multicast_nodes_group(info)
+        except util_network.PrefixFetchError as exc:
+            logging.warning("Skipping All Thread Nodes multicast: %s", exc)
+            log_event("stage_skip", source="otbr-cli", command="networkdiag fetch-all",
+                      stage="multicast-nodes", reason_code=exc.reason_code)
+        else:
+            multicast_network_attempt_levels = MULTICAST_NETWORK_HYBRID_ATTEMPT_LEVELS
+
     # 7. Query multicast networkdiag and merge discovered records
-    fetch_network_diag_topology_multicast(
+    multicast_network_records = fetch_network_diag_topology_multicast(
         extaddr_map,
         thread_network_info,
         router_table_by_router_id,
@@ -2399,6 +2529,76 @@ def fetch_network_diag_topology(
         checkpoint_filepath,
         final_output_path=multicast_output_path,
         collection_context=collection_context,
+        attempt_levels=multicast_network_attempt_levels,
+    )
+
+    if multicast_nodes_group is not None:
+        filename = OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME
+        responders = _collect_multicast_nodes(
+            multicast_nodes_group, thread_network_info or {}, extaddr_map,
+            router_table_by_router_id, primary_bbr_observation,
+            data_file_path(create_checkpoint_filename(filename), td_data_dir) if td_data_dir is not None else None,
+            data_file_path(filename, td_data_dir) if td_data_dir is not None else None,
+            collection_context,
+        )
+        for record in responders.values():
+            _upsert_device_record(network_topology_map, record, extaddr_to_rloc)
+        nodes_summary.update(
+            multicast_nodes_ran=True,
+            multicast_nodes_group=multicast_nodes_group,
+            multicast_nodes_responders=len(responders),
+        )
+        if not responders:
+            ff03_fallback_ran = True
+            nodes_summary["ff03_fallback_ran"] = True
+            logging.warning(
+                "All Thread Nodes multicast returned no parsed responders; "
+                "retrying ff03 levels 480 and 460"
+            )
+            fallback_records = fetch_network_diag_topology_multicast(
+                extaddr_map,
+                thread_network_info,
+                router_table_by_router_id,
+                primary_bbr_observation,
+                network_topology_map,
+                extaddr_to_rloc,
+                checkpoint_filepath,
+                final_output_path=None,
+                collection_context=collection_context,
+                attempt_levels=MULTICAST_NETWORK_HYBRID_FALLBACK_ATTEMPT_LEVELS,
+            )
+            ff03_extaddr_to_rloc = {}
+            for rloc16, record in multicast_network_records.items():
+                extaddr = get_canonical_ext_address(record)
+                if extaddr:
+                    ff03_extaddr_to_rloc[extaddr] = rloc16
+            for record in fallback_records.values():
+                _upsert_device_record(
+                    multicast_network_records, record, ff03_extaddr_to_rloc
+                )
+            _refresh_response_histories(
+                multicast_network_records, collection_context
+            )
+            nodes_summary["ff03_fallback_responders"] = len(fallback_records)
+            if multicast_output_path is not None:
+                save_topology_to_json_file(
+                    multicast_network_records,
+                    multicast_output_path,
+                    include_otbr_role_evidence=True,
+                )
+
+    if ff03_fallback_ran:
+        multicast_network_attempt_levels = (
+            *multicast_network_attempt_levels,
+            *MULTICAST_NETWORK_HYBRID_FALLBACK_ATTEMPT_LEVELS,
+        )
+    log_event(
+        "collector_summary", source="otbr-cli", command="networkdiag fetch-all",
+        stage="multicast-network",
+        ff03_tlv_ladder=[
+            get_tlv_values_for_detail_level(level)
+            for level in multicast_network_attempt_levels
+        ],
     )
 
     # 7b. Query per-router details and merge
@@ -2416,7 +2616,7 @@ def fetch_network_diag_topology(
     )
 
     # 8. Expand child nodes from router child tables
-    fetch_network_diag_topology_expand_children(
+    multicast_fast_skips = fetch_network_diag_topology_expand_children(
         expand_children,
         router_rlocs,
         network_topology_map,
@@ -2432,6 +2632,8 @@ def fetch_network_diag_topology(
         children_ping_fallback,
         collection_context,
     )
+    if multicast_nodes:
+        nodes_summary["multicast_fast_skips"] = multicast_fast_skips
 
     logging.info(
         f"Poll consolidation complete: {len(network_topology_map)} unique devices found in topology map."
@@ -2443,11 +2645,13 @@ def fetch_network_diag_topology(
             network_topology_map,
             final_output_path,
             include_otbr_role_evidence=True,
+            **({"summary_fields": nodes_summary} if nodes_summary else {}),
         )
     else:
         log_event(
             "collector_summary", source="otbr-cli", command="networkdiag fetch-all",
             stage="final", records=len(network_topology_map), final="not_requested",
+            **nodes_summary,
         )
 
     return network_topology_map
@@ -2531,6 +2735,8 @@ def save_topology_to_json_file(
     checkpoint: bool = False,
     include_otbr_role_evidence: bool = False,
     stage: str | None = None,
+    snapshot_metadata: dict | None = None,
+    summary_fields: dict | None = None,
 ):
     """Converts dict format to list format and saves to JSON."""
     checkpoint_event = checkpoint or (
@@ -2542,6 +2748,7 @@ def save_topology_to_json_file(
         OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME: "networkdiag fetch-all",
         OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME: "networkdiag multicast-network",
         OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME: "networkdiag multicast-neighbors",
+        OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME: "networkdiag multicast-nodes",
     }.get(filename_key, "networkdiag")
     if filename is None:
         log_event(
@@ -2551,9 +2758,10 @@ def save_topology_to_json_file(
         )
         return
 
+    records = data
     network_map = []
 
-    for rloc, data in data.items():
+    for rloc, data in records.items():
         # Set the order of priority fields in the output JSON for better readability, 
         # with key fields like rloc16, extaddr, device_label at the top, and then the 
         # more detailed fields like mode, ipv6_addrs, children, counters grouped together below. 
@@ -2623,6 +2831,8 @@ def save_topology_to_json_file(
             ]))
             if "_merge_conflicts" in data:
                 network_node["_merge_conflicts"] = data["_merge_conflicts"]
+        if snapshot_metadata is not None:
+            network_node.update(snapshot_metadata)
         network_map.append(network_node)
 
     payload = [
@@ -2643,7 +2853,7 @@ def save_topology_to_json_file(
             "_error" in record
             or record.get("network_diagnostic_status") == "no-response"
         )
-        for record in data.values()
+        for record in records.values()
     )
     try:
         if checkpoint:
@@ -2656,7 +2866,8 @@ def save_topology_to_json_file(
             written = save_final_json(
                 payload, filename,
                 CollectionWriteOutcome.partial(has_usable_data=bool(network_map))
-                if has_failures else CollectionWriteOutcome.complete(),
+                if has_failures or (snapshot_metadata is not None and not network_map)
+                else CollectionWriteOutcome.complete(),
                 writer=save_json_atomic,
             )
     except Exception as exc:
@@ -2679,6 +2890,7 @@ def save_topology_to_json_file(
             "collector_summary", source="otbr-cli", command=command,
             stage=event_stage, records=len(payload),
             final="saved" if written else "retained_previous",
+            **(summary_fields or {}),
         )
     if written:
         logging.info(
@@ -2841,6 +3053,63 @@ def main_multicast_neighbors(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def main_multicast_nodes(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the verified All Thread Nodes multicast group."""
+    logging.basicConfig(
+        level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s"
+    )
+    parser = argparse.ArgumentParser(description="Query the verified All Thread Nodes multicast group (ff33)")
+    parser.add_argument("--datadir", default=None, help=TD_DATA_DIR_ARG_HELP)
+    td_data_dir = resolve_data_dir(data_dir=parser.parse_args(argv).datadir)
+    filename = OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME
+    command = "networkdiag multicast-nodes"
+    started = time.monotonic()
+    log_event("step_start", source="otbr-cli", command=command,
+              stage="preflight", step="thread-network-info", current=1, total=1)
+    try:
+        thread_network_info = util_network.fetch_thread_network_info()
+    except ValueError as exc:
+        log_event("step_end", source="otbr-cli", command=command,
+                  stage="preflight", step="thread-network-info", current=1, total=1,
+                  state="raised", elapsed_s=time.monotonic() - started,
+                  reason_code="group-unresolved", error_type=type(exc).__name__)
+        logging.error("Cannot verify the All Thread Nodes group: %s", exc)
+        return 5
+    log_event("step_end", source="otbr-cli", command=command,
+              stage="preflight", step="thread-network-info", current=1, total=1,
+              state="returned", elapsed_s=time.monotonic() - started)
+
+    label_path = data_file_path(EXTADDR_DEVICE_LABEL_MAP_FILENAME, td_data_dir)
+    extaddr_map = load_extaddr_device_label_map(label_path) if os.path.exists(label_path) else {}
+    routers = fetch_and_parse_router_table(extaddr_map)
+    router_table_by_router_id = {
+        router["router_id"]: router for router in routers if router.get("router_id") is not None
+    }
+    try:
+        data = fetch_network_diag_topology_multicast_nodes(
+            extaddr_map, thread_network_info, router_table_by_router_id,
+            checkpoint_filepath=data_file_path(create_checkpoint_filename(filename), td_data_dir),
+            final_output_path=data_file_path(filename, td_data_dir),
+        )
+    except util_network.PrefixFetchError as exc:
+        logging.error("Cannot verify the All Thread Nodes group: %s", exc)
+        return 5
+    print_network_diag_topology(data)
+    return 0
+
+
+def add_multicast_nodes_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--multicast-nodes", action="store_true", default=True,
+        help="Also query the verified All Thread Nodes multicast group (ff33; default)",
+    )
+    group.add_argument(
+        "--no-multicast-nodes", dest="multicast_nodes", action="store_false",
+        help="Skip the All Thread Nodes multicast stage",
+    )
+
+
 def main_fetch_all(argv: Sequence[str] | None = None) -> int:
     """Main entry point with optional command-line arguments."""
 
@@ -2907,6 +3176,7 @@ def main_fetch_all(argv: Sequence[str] | None = None) -> int:
         default=False,
         help="Ping a child once after all enabled diagnostic policies receive no response",
     )
+    add_multicast_nodes_options(parser)
 
     args = parser.parse_args(argv)
     td_data_dir = resolve_data_dir(data_dir=args.datadir)
@@ -2947,6 +3217,7 @@ def main_fetch_all(argv: Sequence[str] | None = None) -> int:
             children_ping_fallback=args.children_ping_fallback,
             checkpoint_filepath=checkpoint_filepath,
             final_output_path=save_json_filepath,
+            multicast_nodes=args.multicast_nodes,
         )
 
         # print the topology in tree format to console
@@ -2991,6 +3262,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Scan networkdiag topology via multicast to one-hop neighbors (ff02::1)",
         add_help=False,
     )
+    subparsers.add_parser(
+        "multicast-nodes",
+        help="Query the verified All Thread Nodes multicast group (ff33)",
+        add_help=False,
+    )
 
     args, command_argv = parser.parse_known_args(argv)
     if args.datadir is not None:
@@ -3001,6 +3277,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return main_multicast_network(command_argv)
     if args.networkdiag_command == "multicast-neighbors":
         return main_multicast_neighbors(command_argv)
+    if args.networkdiag_command == "multicast-nodes":
+        return main_multicast_nodes(command_argv)
 
     parser.print_help()
     return 0

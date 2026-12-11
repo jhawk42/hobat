@@ -60,16 +60,24 @@ def exec_ot_ctl_dispatch(cmd, container_name=None):
     exit_code = None
     stdout = None
     stderr = None
+    stdin_fds = ()
     try:
         # Run the command and capture output
         timeout_sec = int(os.environ.get(
             TD_OT_CTL_TIMEOUT_ENV, TD_OT_CTL_TIMEOUT_DEFAULT))
+        run_kwargs = {}
+        if container_name is not None:
+            # Hold docker-exec stdin open: socket proxies such as socat drop
+            # output after 0.5s of silence once stdin reaches EOF.
+            stdin_fds = os.pipe()
+            run_kwargs["stdin"] = stdin_fds[0]
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
             check=True,
             timeout=timeout_sec,
+            **run_kwargs,
         )
         stdout, stderr = result.stdout, result.stderr
         exit_code = result.returncode
@@ -104,6 +112,8 @@ def exec_ot_ctl_dispatch(cmd, container_name=None):
 
         return f"Error: {safe_err_str}"
     finally:
+        for fd in stdin_fds:
+            os.close(fd)
         sizes = {
             f"{name}_bytes": (
                 None if value is None
@@ -112,10 +122,18 @@ def exec_ot_ctl_dispatch(cmd, container_name=None):
             for name, value in (("stdout", stdout), ("stderr", stderr))
         }
         stdout_empty = None if stdout is None else not stdout.strip()
+        # Non-interactive ot-ctl exits cleanly only after Done/Error or a closed session.
+        terminated = None
+        if state == "returned" and isinstance(stdout, str):
+            lines = stdout.strip().splitlines()
+            terminated = bool(lines) and (
+                lines[-1].strip() == "Done" or lines[-1].startswith("Error ")
+            )
         stderr_text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr
         level = (
             logging.ERROR if state != "returned"
-            else logging.WARNING if stderr or stdout_empty else logging.INFO
+            else logging.WARNING if stderr or stdout_empty or terminated is False
+            else logging.INFO
         )
         logging.log(
             level, "%s",
@@ -127,6 +145,7 @@ def exec_ot_ctl_dispatch(cmd, container_name=None):
                 elapsed_s=max(0.0, time.monotonic() - started_at),
                 **sizes,
                 stdout_empty=stdout_empty,
+                terminated=terminated,
                 stderr_present=None if stderr is None else bool(stderr),
                 stderr=stderr_text,
             ),

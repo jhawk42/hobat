@@ -7,6 +7,8 @@ Tests the 8 new parsing functions added for TLVs: 23, 4, 6, 24, 25, 26, 27, 5
 import os
 import ipaddress
 
+import pytest
+
 import otbr_cli_networkdiag_topology as topology
 from otbr_cli_networkdiag_util import (
     TLV_VALUES_BASIC_8,
@@ -830,6 +832,29 @@ def test_request_summary_does_not_use_unrelated_direct_or_unsent_requests():
     assert record.get("tlv_request_values") is None
     assert record["tlv_response_values"] == "0 1 2"
     assert unsent["request_id"] not in collection["sent_request_ids"]
+
+
+@pytest.mark.parametrize("responded", [False, True])
+def test_all_thread_nodes_requests_require_matching_response_history(responded):
+    from otbr_cli_networkdiag_parsers import mark_diagnostic_request_sent
+
+    collection = create_diagnostic_collection_context()
+    group = "ff33:40:fd00:0:0:0:0:1"
+    request = register_diagnostic_request(collection, "multicast-nodes", group, 0, "0 1 2 8 23")
+    mark_diagnostic_request_sent(collection, request)
+    record = {
+        "rloc16": "0x1001",
+        "tlv_response_history": [{
+            "capture_stage": "multicast-nodes",
+            "capture_target": group if responded else "ff33:40:fd01:0:0:0:0:1",
+            "parse_status": "valid",
+            "received_type_ids": [0, 1, 2],
+        }],
+    }
+
+    topology._refresh_record_tlv_summaries(record, collection)
+
+    assert record.get("tlv_request_values") == ("0 1 2 8 23" if responded else None)
 
 
 def test_request_summary_includes_network_multicast_for_directly_discovered_device():

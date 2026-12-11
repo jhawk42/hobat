@@ -228,6 +228,7 @@ def _add_otbr_cli_commands(subparsers: argparse._SubParsersAction) -> None:
         default=False,
         help="Ping a child once after all enabled diagnostic policies receive no response",
     )
+    otbr_cli_networkdiag_topology.add_multicast_nodes_options(networkdiag_topology_p)
 
     networkdiag_sub.add_parser(
         "multicast-network",
@@ -237,6 +238,11 @@ def _add_otbr_cli_commands(subparsers: argparse._SubParsersAction) -> None:
         "multicast-neighbors",
         help="Scan networkdiag topology via multicast to one-hop neighbors (ff02::1)",
     )
+    networkdiag_nodes_p = networkdiag_sub.add_parser(
+        "multicast-nodes",
+        help="Query the verified All Thread Nodes multicast group (ff33)",
+    )
+    networkdiag_nodes_p.add_argument("--datadir", default=argparse.SUPPRESS, help=TD_DATA_DIR_ARG_HELP)
     device_p = otbr_cli_sub.add_parser(
         "device",
         help="Run explicit active Thread device commands",
@@ -1064,6 +1070,9 @@ def _dispatch_otbr_cli(
             )
             if getattr(args, "children_ping_fallback", False):
                 networkdiag_argv.append("--children-ping-fallback")
+            networkdiag_argv.append(
+                "--multicast-nodes" if args.multicast_nodes else "--no-multicast-nodes"
+            )
         return _normalize_module_rc(
             otbr_cli_networkdiag_topology.main(
                 _forward_with_datadir(args, networkdiag_argv)
