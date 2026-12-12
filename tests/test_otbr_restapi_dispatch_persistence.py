@@ -28,6 +28,12 @@ from util_data import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _unicast_only_fetch_all(monkeypatch):
+    """These tests cover the unicast sweep; multicast hybrid has its own tests."""
+    monkeypatch.setattr(diagnostics_module, "_default_multicast_hybrid", lambda *_args: False)
+
+
 @pytest.mark.parametrize("kind", ["json", "text", "json_file", "text_file"])
 @pytest.mark.parametrize("relative", [False, True])
 def test_dataset_input_reaches_mutating_client_once(tmp_path, kind, relative):

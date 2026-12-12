@@ -312,7 +312,7 @@ def test_topology_timing_overrides_reach_diagnostic_workflow(tmp_path) -> None:
         [
             "--poll-interval", "0.25", "--poll-timeout", "44",
             "topology", "--task-timeout", "33", "--skip-mesh-diagnostics",
-            "--no-enrich-mac-counters", "--no-progress",
+            "--no-enrich-mac-counters", "--no-progress", "--no-multicast-hybrid",
         ]
     )
     args.td_data_dir = tmp_path

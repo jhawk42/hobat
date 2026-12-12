@@ -26,7 +26,7 @@ These options apply to every command and must be placed **before** the subcomman
 |---|---|---|
 | `--host HOST` | `127.0.0.1` | OTBR REST API host |
 | `--port PORT` | `8081` | OTBR REST API port |
-| `--base-url URL` | — | Override host/port with a full base URL |
+| `--base-url URL` / `--url URL` | — | Override host/port with a full base URL |
 | `--timeout SECS` | `10` | HTTP request timeout in seconds |
 | `--accept MIME` | `application/vnd.api+json` | Default `Accept` header; choices: `application/vnd.api+json`, `application/json`, `text/plain` |
 | `--raw` | off | Return raw JSON:API envelopes instead of flattened output |
@@ -61,6 +61,7 @@ These options apply to every command and must be placed **before** the subcomman
 | `diagnostics get` | Get a single diagnostic record by ID |
 | `diagnostics fetch` | Fetch diagnostics for one device (enqueue + wait + return result) |
 | `diagnostics fetch-all` | Fetch diagnostics for all (or given) devices |
+| `diagnostics multicast` | Collect observed responders with the `ff03` or `ff33` TLV ladder |
 | `actions list` | List all actions |
 | `actions get` | Get a single action by ID |
 | `actions enqueue add-thread-device` | Enqueue `addThreadDeviceTask` (**experimental; requires `--lab`**) |
@@ -422,6 +423,98 @@ PYTHONPATH=src python3 -m td_cli otbr-restapi --no-auto-output \
 
 ---
 
+#### `diagnostics multicast`
+
+Opt in to one of two Thread multicast groups. No group is selected by default,
+and this command is not part of `fetch-all`, topology, the dashboard, or the
+scheduler. Use a multicast-capable OTBR REST build that exposes to-many
+diagnostic results (upstream [multicast support](https://github.com/openthread/ot-br-posix/pull/3725)
+or an equivalent build).
+
+```text
+diagnostics multicast --group {ff03,ff33}
+                      [--expect-mesh-local-prefix PREFIX]
+                      [--types TLV [TLV ...]]
+                      [--task-timeout SECONDS]
+                      [--poll-interval SECONDS] [--poll-timeout SECONDS]
+                      [--max-results COUNT]
+```
+
+```bash
+PYTHONPATH=src python3 -m td_cli otbr-restapi diagnostics multicast --group ff03
+PYTHONPATH=src python3 -m td_cli otbr-restapi diagnostics multicast --group ff33 \
+    --expect-mesh-local-prefix fd00:1234:5678:9abc::/64
+```
+
+- `ff03` sends to `ff03::1`, the realm-local group for full Thread devices
+  (FTDs) and minimal end devices (MEDs). A single active-dataset read provides
+  scope metadata when available; failure is a warning.
+- `ff33` sends to `ff33:40:<mesh-local prefix>::1`, the network-specific All
+  Thread Nodes group. It uses a current `/64` from the same endpoint, not
+  a cache. An optional prefix assertion must agree before the first POST.
+  The command checks the prefix and observed Extended PAN ID again after
+  any POST attempt. It never substitutes another group.
+- `ff33` also reaches sleepy end devices through their parents. Parent
+  buffering and sleeping or late responders can limit what returns. Neither
+  group measures complete coverage, and a missing responder is not offline.
+  Router-form and child-form describe the RLOC16, not a verified role.
+
+| Level | Types | Purpose |
+|---|---|---|
+| L1 | `extAddress rloc16 mode ipv6Addresses eui` (0 1 2 8 23) | Capture EUI-64 when returned |
+| L2 | `extAddress rloc16 mode ipv6Addresses` (0 1 2 8) | Coverage and IPv6 without requesting EUI-64 |
+| L3 | `extAddress rloc16 mode` (0 1 2) | Minimal request for additional responders |
+
+This sends **three live mesh queries** per default run. Expect about 45 seconds
+at the default 15 seconds per action, plus submission, polling and retrieval;
+this is not a worst-case bound. `--task-timeout` is an integer 1–60.
+Polling defaults to every 2 seconds. The submission and polling deadline
+defaults to the task timeout plus the largest of 5 seconds, 20% of the task
+timeout, and twice the poll interval. Each terminal action has a separate
+retrieval budget of at most 60 seconds and a default `--max-results` of 512.
+OTBR's queue time counts toward the task timeout. The command checks for a
+pending or active diagnostic action before each POST, but this is not a lock.
+An uncertain POST is never retried, and the command does not overlap another
+action whose status it cannot establish.
+
+| Per-level outcome | Effect on ladder | Exit for a single-action trial |
+|---|---|---|
+| `completed`, `partial`, `completed-empty` | Continue; retain any valid observations | 0 |
+| `results-unavailable`, `unexpected-result-shape` | Continue after verified terminal status | 5 |
+| `server-rejected` (HTTP 422), `action-failed`, `action-stopped` | Continue; no assumption about the rejection cause | 4 |
+| `server-busy` | Stop; no POST for this level | 4 |
+| `poll-timeout` | Stop; action may still be running | 5 |
+| `contention-check-failed`, `submit-indeterminate`, `action-status-unverified` | Stop; later levels are `not-run` | 3, 4 or 5 depending on the failure |
+
+Merged items are keyed by valid extended address, not by RLOC16. Later levels
+fill empty fields and add new responders without overwriting L1 EUI-64.
+The output includes per-level action and result IDs, counts, unmatched
+references, invalid fields, and identity conflicts.
+
+| Default ladder outcome | Snapshot | Exit |
+|---|---|---|
+| `group-unresolved`, `prefix-mismatch` | Retain previous; no POST | 3/4/5 for resolution failure, 2 for a mismatch |
+| `network-scope-changed`, `network-scope-unverified` | Retain previous; observations are in the outcome | 5 |
+| `completed-empty` (all three levels empty) | Retain previous | 0 |
+| `completed` | Replace | 0 |
+| `partial` (usable L2, at least one level not `completed`) | Replace with `meta.multicast.partial: true` | 0 |
+| `incomplete` (no usable L2) | Retain previous even if L1 or L3 has data | Stopping level's code, otherwise L2's nonzero code or 5 |
+
+`--types` runs a single-action trial. It accepts TLV names or numbers, but
+rejects MeshDiag types (`children`, `childIpv6Addresses`, `routerNeighbors`)
+before contacting OTBR. Trials never replace the snapshot, even on success.
+
+With an output path, the command writes a standalone snapshot when eligible
+and an atomic `.outcome.json` companion even when the snapshot is retained.
+The default filenames are per group; `--output FILE` overrides them and
+writes the outcome beside `FILE`. `--no-auto-output` without `--output`
+prints JSON and writes neither file. With stdout output, `--raw` adds the
+action and validated diagnostic envelopes; it does not change validation or
+the on-disk snapshot. The active-dataset body is never output or logged,
+even with debug or the Thread-secret logging override.
+
+---
+
 #### `diagnostics fetch-all`
 
 Fetch diagnostics for all known devices (or a given list), one device at a time. The device list is automatically refreshed via `updateDeviceCollectionTask` before fetching (pass `--no-update-devices` to skip). MAC counter enrichment and per-device progress are on by default.
@@ -431,11 +524,13 @@ diagnostics fetch-all [--device-ids ID ...]
                       [--types TLV ...]
                       [--preset {recommended,full,minimal,basic}]
                       [--task-timeout SECS]
+                      [--multicast-hybrid | --no-multicast-hybrid]
                       [--destination-type TYPE]
                       [--children-expand-by-rloc | --no-children-expand-by-rloc]
                       [--no-update-devices]
                       [--no-fallback]
                       [--fallback-preset {medium,minimal,basic}]
+                      [--multicast-hybrid | --no-multicast-hybrid]
                       [--preserve-diagnostics]
                       [--items-only]
                       [--no-enrich-mac-counters]
@@ -451,6 +546,7 @@ diagnostics fetch-all [--device-ids ID ...]
 | `--child-poll-timeout` | derived | Independent client polling budget for child actions; must satisfy the derived timing minimum |
 | `--children-fetch-fast` / `--children-fetch-fast-no` | fast enabled | Enable or disable MTD fast TLVs 0, 1, 2, 8 |
 | `--children-fetch-detail` / `--children-fetch-detail-no` | detail disabled | Enable or disable optional MTD detail TLVs 0, 1, 2, 8, 9 |
+| `--multicast-hybrid` / `--no-multicast-hybrid` | on (auto) | Query `ff03` and `ff33` multicast first and skip unicast for devices whose multicast data already satisfies the same rules as OTBR CLI `--multicast-nodes`; see [Multicast hybrid](#multicast-hybrid---multicast-hybrid) |
 | `--destination-type` | `extended` | Destination addressing mode: `extended`, `mleid`, or `rloc`; alternate modes require `--no-children-expand-by-rloc` |
 | `--children-expand-by-rloc` / `--no-children-expand-by-rloc` | on | Enable or disable querying children from selected parents' `childTable` by RLOC16 after the extended-address sweep |
 | `--no-update-devices` | off | Skip `updateDeviceCollectionTask`; use the cached device list |
@@ -559,7 +655,7 @@ four hex digits. For example, parent `0x9400` with child IDs 53 and 14 gives
   recorded for that target and expansion continues with the next one.
 - **Outcome:** the structured outcome gains a `childrenExpansion` object with
   `enabled`, `partial`, `parentCount`, `targetCount`, `attemptedCount`,
-  `completedCount`, `coveredCount`, per-target `results` (destination,
+  `completedCount`, `coveredCount`, `relocatedCount`, per-target `results` (destination,
   `rloc16`, parent identity, `childId`, mode, policy, status, and the validated
   `extAddress` when known), and parent/entry `issues`. Each expansion result's
   `status` remains its original attempt status; accepted detail recovery also
@@ -577,8 +673,61 @@ four hex digits. For example, parent `0x9400` with child IDs 53 and 14 gives
   only against a user-built Docker image; older servers may return no result
   or a wrong device, which is reported as `invalid_response`. RLOC16 values
   can become stale if a child reattaches between the parent read and the
-  child request. Each target adds up to one action per enabled pass plus
+  child request. A parent can also keep a moved child's entry until it
+  times out. If such a target fails and the previous saved `fetch-all`
+  showed that RLOC16 belonged to child E, and this run collected E (same mode
+  class) at a different child RLOC16, the target keeps its failed status and
+  attempts but gains `relocatedTo: {extAddress, rloc16}`, counts in
+  `relocatedCount`, and does not make the outcome `partial`. Without a usable
+  prior snapshot, the failure is reported as before. Each target adds up to one action per enabled pass plus
   retries, so mesh load and runtime grow with the number of children.
+
+##### Multicast hybrid (`--multicast-hybrid`)
+
+On by default for `diagnostics fetch-all` and the diagnostics step in
+`topology`; use `--no-multicast-hybrid` for a unicast-only sweep. It follows the OTBR CLI
+`networkdiag fetch-all --multicast-nodes` design: collect broadly by
+multicast, then send unicast requests only to devices whose multicast replies
+are not enough. It needs `--destination-type extended`, the default
+mode-aware (recommended) child policy, and no `--raw`. Without an explicit
+flag it turns itself off (logged) for those unsupported options and for
+`--device-ids`, where a whole-mesh multicast costs more than a few unicast
+requests; an explicit `--multicast-hybrid` with unsupported options is a
+usage error.
+
+- **Order:** device refresh, one diagnostics clear (unless
+  `--preserve-diagnostics`), `ff03::1` level A1 (recommended TLVs), `ff03::1`
+  level A2 (router medium TLVs, only when an inventory router is still not
+  covered), then `ff33` levels L1–L3 on the verified mesh-local prefix, then
+  unicast for uncovered devices and RLOC child expansion. If the `ff33` scope
+  cannot be read, or changes during the ladder, the `ff33` results are not
+  used.
+- **Router rule:** a router or leader is skipped when its non-conflicting
+  `ff03` replies together contain more than three TLV fields and a router
+  RLOC16; with child expansion on, they must also include `childTable`.
+  `ff33` replies do not count for routers.
+- **Child rule:** a child needs a child RLOC16, all three mode flags and
+  valid IPv6 addresses. An MTD child is skipped only when MTD fast is on and
+  detail is off; an FTD child also needs `macCounters` from `ff03`. Children
+  with unknown mode are always queried. A roster RLOC16 that disagrees with
+  multicast, or an identity/EUI/RLOC conflict between levels, prevents a skip.
+- **Expansion:** an RLOC target whose RLOC16 belongs to one non-conflicting
+  multicast child is recorded as `covered` with reason `multicast_satisfied`.
+- **Outcome:** skipped devices are `completed` with `attempts: 0`,
+  `coverageResult: "multicast-satisfied"`, and `multicastCoverage`
+  provenance (stages, action IDs, diagnostic IDs); their items carry the same
+  `collection` provenance. `multicastHybrid` records stages, groups, ladder
+  results, conflicts and multicast elapsed time.
+- **Safety:** if a multicast action may still be running (busy server,
+  poll timeout, unverified status, indeterminate submit), the command stops
+  with exit code 4 before any unicast and writes nothing. Other multicast
+  failures just leave devices uncovered.
+- **Limits:** skipped devices are not refreshed by unicast, so the snapshot
+  can hold fewer fields than a unicast reply would (for example routers
+  without vendor fields). Child-detail recovery cannot use a multicast-covered
+  parent. The hybrid path has been checked offline against saved evidence and in
+  one paired live run (about 54% less wall time, 3 unicast attempts instead
+  of 76).
 
 Examples:
 
@@ -1065,7 +1214,7 @@ PYTHONPATH=src python3 -m td_cli otbr-restapi \
 
 ### `topology`
 
-Run the full topology sweep in a single command. Executes three steps in sequence and writes all output files automatically under `--datadir`:
+Run the full topology sweep in a single command. Executes three steps in sequence and writes all output files automatically under `--datadir`. The diagnostics step uses the multicast hybrid by default when the recommended policy is selected.
 
 | Step | Action | Output file |
 |---|---|---|
@@ -1086,6 +1235,7 @@ topology [--preset {recommended,full,minimal,basic}]
          [--no-enrich-mac-counters]
          [--no-fallback]
          [--fallback-preset {medium,minimal,basic}]
+         [--multicast-hybrid | --no-multicast-hybrid]
          [--preserve-diagnostics]
 ```
 
@@ -1103,6 +1253,7 @@ topology [--preset {recommended,full,minimal,basic}]
 | `--no-enrich-mac-counters` | off | Disable MAC counter enrichment on the diagnostics result |
 | `--no-fallback` | off | Disable additional actions while retaining known-child initial sets |
 | `--fallback-preset` | off | Opt in to one terminal-failure retry for Step 2 with `medium`, `minimal`, or `basic` |
+| `--multicast-hybrid` / `--no-multicast-hybrid` | on (auto) | Use multicast before unicast for Step 2; automatically off for unsupported/custom diagnostic policy or `--raw`; use `--no-multicast-hybrid` to opt out |
 | `--preserve-diagnostics` | off | Keep existing diagnostics instead of the default one-time clear before Step 2 |
 
 Progress for each step and each device is printed to stderr. Pass `--no-progress` (global flag) to suppress. Compatibility arrays remain in the three primary files. The diagnostic and mesh steps also write `.outcome.json` sidecars with partial/per-device metadata.
@@ -1158,6 +1309,8 @@ When `--no-auto-output` is not set and `--output` is not specified, fetch/list c
 | `diagnostics list` | `td-otbr-restapi-diagnostics-list.json` |
 | `diagnostics fetch` | `td-otbr-restapi-diagnostics-fetch.json` |
 | `diagnostics fetch-all` | `td-otbr-restapi-diagnostics-fetch-all.json` |
+| `diagnostics multicast --group ff03` | `td-otbr-restapi-diagnostics-multicast-ff03.json` |
+| `diagnostics multicast --group ff33` | `td-otbr-restapi-diagnostics-multicast-ff33.json` |
 | `actions list` | `td-otbr-restapi-actions-list.json` |
 | `mesh-diagnostics fetch` | `td-otbr-restapi-mesh-diagnostics-fetch.json` |
 | `mesh-diagnostics fetch-all` | `td-otbr-restapi-mesh-diagnostics-fetch-all.json` |

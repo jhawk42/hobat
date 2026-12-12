@@ -19,6 +19,13 @@ from td_const import OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
 from otbr_restapi_util import CHILD_MEDIUM_DIAGNOSTIC_TLVS, OTBRRestApiClient
 
 
+@pytest.fixture(autouse=True)
+def _unicast_only_fetch_all(monkeypatch):
+    """These tests cover the unicast sweep; multicast hybrid has its own tests."""
+    monkeypatch.setattr(diagnostics_module, "_default_multicast_hybrid", lambda *_args: False)
+    monkeypatch.setattr(topology_module, "_default_multicast_hybrid", lambda *_args: False)
+
+
 def test_devices_fetch_skips_checkpoint_when_output_path_is_resolved_and_complete() -> None:
     client = Mock()
     client.fetch_device_collection.return_value = [{"id": "dev-1"}]

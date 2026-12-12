@@ -17,6 +17,8 @@ from td_const import (
     OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME,
     OTBR_RESTAPI_DIAGNOSTICS_FETCH_FILENAME,
     OTBR_RESTAPI_DIAGNOSTICS_LIST_FILENAME,
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_FILENAME,
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_FILENAME,
     OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_ALL_FILENAME,
     OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_FILENAME,
 )
@@ -61,6 +63,7 @@ COMMAND_CONTRACTS = (
     PersistenceContract("otbr-restapi diagnostics get", EXPLICIT_JSON, "dispatch_diagnostics"),
     PersistenceContract("otbr-restapi diagnostics fetch", AUTOMATIC_JSON, "dispatch_diagnostics"),
     PersistenceContract("otbr-restapi diagnostics fetch-all", AUTOMATIC_JSON, "dispatch_diagnostics"),
+    PersistenceContract("otbr-restapi diagnostics multicast", AUTOMATIC_JSON, "dispatch_diagnostics"),
     PersistenceContract("otbr-restapi actions list", AUTOMATIC_JSON, "dispatch_actions"),
     PersistenceContract("otbr-restapi actions get", EXPLICIT_JSON, "dispatch_actions"),
     PersistenceContract("otbr-restapi actions enqueue add-thread-device", EXPLICIT_JSON, "dispatch_actions"),
@@ -91,7 +94,7 @@ def test_every_inventory_row_has_a_persistence_classification(contract):
 
 def test_inventory_has_every_approved_command_once():
     commands = [contract.command for contract in COMMAND_CONTRACTS]
-    assert len(commands) == 37
+    assert len(commands) == 38
     assert len(set(commands)) == len(commands)
 
 
@@ -106,6 +109,16 @@ def test_rest_auto_output_filename_matrix_is_exact():
         ("mesh-diagnostics", "fetch"): OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_FILENAME,
         ("mesh-diagnostics", "fetch-all"): OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_ALL_FILENAME,
     }
+
+
+@pytest.mark.parametrize(("group", "filename"), [
+    ("ff03", OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_FILENAME),
+    ("ff33", OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_FILENAME),
+])
+def test_standalone_multicast_snapshot_is_in_automatic_output_inventory(group, filename, tmp_path):
+    parser = rest_cli.build_parser()
+    args = parser.parse_args(["diagnostics", "multicast", "--group", group])
+    assert rest_cli._auto_output_path(args, tmp_path) == str(tmp_path / filename)
 
 
 def _run_with_result(argv: list[str], result):

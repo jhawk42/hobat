@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -15,8 +17,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from uuid import UUID
 
+from td_device_fields import is_placeholder_ext_address
+from td_network_identity import all_thread_nodes_group, canonical_ext_pan_id, parse_mesh_local_network
+from td_record_merge import value_is_empty
 from td_restapi_diagnostic_recovery import (
     _NETWORK_DIAGNOSTIC_TYPE_ALIASES,
     _NETWORK_DIAGNOSTIC_TYPE_IDS,
@@ -27,6 +33,7 @@ from td_restapi_diagnostic_recovery import (
     _parse_child_id,
     _parse_rloc16,
     _parse_router_rloc16,
+    _expansion_target_resolved,
     _usable_ext_address,
     reconcile_rest_diagnostics,
 )
@@ -62,6 +69,8 @@ DIAGNOSTICS_DEFAULT_DEVICE_COUNT = 255
 DIAGNOSTICS_DEFAULT_TASK_TIMEOUT = 15
 DIAGNOSTICS_DEFAULT_POLL_INTERVAL = 2.0
 DIAGNOSTICS_DEFAULT_POLL_TIMEOUT = 20.0
+MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS = 512
+_MULTICAST_RETRIEVAL_TIMEOUT = 60.0
 
 # Mesh diagnostics workflow defaults
 MESH_DIAGNOSTICS_DEFAULT_TASK_TIMEOUT = 15
@@ -79,6 +88,16 @@ RETRY_JITTER_DEFAULT = 0.0
 RETRYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _BODY_READ_ERRORS = (IncompleteRead, RemoteDisconnected, TimeoutError, ConnectionError)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
+
+
+_open_same_endpoint = build_opener(_NoRedirect()).open
+
+
 SENSITIVE_BODY_KEY_MARKERS = (
     "credential",
     "networkkey",
@@ -793,6 +812,12 @@ BASIC_DIAGNOSTIC_TLVS: list[str] = [
     DIAG_TLV_IPV6_ADDRESSES,
 ]
 
+MULTICAST_DIAGNOSTIC_TLV_LADDER = (
+    ("L1", (*BASIC_DIAGNOSTIC_TLVS, DIAG_TLV_EUI)),
+    ("L2", tuple(BASIC_DIAGNOSTIC_TLVS)),
+    ("L3", tuple(tlv for tlv in BASIC_DIAGNOSTIC_TLVS if tlv != DIAG_TLV_IPV6_ADDRESSES)),
+)
+
 ROUTER_MEDIUM_DIAGNOSTIC_TLVS: list[str] = [
     DIAG_TLV_EXT_ADDRESS,
     DIAG_TLV_RLOC16,
@@ -854,6 +879,7 @@ class DestinationType:
     EXTENDED   = "extended"  # extAddress, 16-char hex — wire value: "extended"
     ML_EID_IID = "mleid"     # Mesh-Local EID IID, 16-char hex — wire value: "mleid"
     RLOC       = "rloc"      # RLOC16, 6-char hex (e.g. "f000") — wire value: "rloc"
+    IPV6       = "ipv6"
 
 
 class DeviceType:
@@ -873,6 +899,75 @@ class ActionType:
     GET_ENERGY_SCAN          = "getEnergyScanTask"
     UPDATE_DEVICE_COLLECTION = "updateDeviceCollectionTask"
     # discoverThreadNetworksTask — listed as TODO in openapi.yaml; not yet implemented on server
+
+
+@dataclass(frozen=True)
+class ActionResultRefs:
+    kind: Literal["many", "one", "absent"]
+    ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MulticastScope:
+    mesh_local_prefix: str | None
+    ext_pan_id: str | None
+    ext_pan_id_invalid: bool
+    active_timestamp: dict[str, int | bool] = field(default_factory=dict)
+
+    def metadata(self) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if self.mesh_local_prefix is not None:
+            fields["meshLocalPrefix"] = self.mesh_local_prefix
+        if self.ext_pan_id is not None:
+            fields["extPanId"] = self.ext_pan_id
+        if self.ext_pan_id_invalid:
+            fields["extPanIdStatus"] = "invalid"
+        if self.active_timestamp:
+            fields["activeTimestamp"] = self.active_timestamp
+        return fields
+
+    def compare(self, after: MulticastScope) -> str | None:
+        if self.mesh_local_prefix is None or after.mesh_local_prefix is None:
+            return "network-scope-unverified"
+        if self.mesh_local_prefix != after.mesh_local_prefix or (
+            self.ext_pan_id is not None and after.ext_pan_id is not None
+            and self.ext_pan_id != after.ext_pan_id
+        ):
+            return "network-scope-changed"
+        if self.ext_pan_id_invalid or after.ext_pan_id_invalid or self.ext_pan_id != after.ext_pan_id:
+            return "network-scope-unverified"
+        return None
+
+
+@dataclass
+class MulticastLevelResult:
+    level: str
+    types: list[str]
+    outcome: str = "not-run"
+    reason: str | None = None
+    exit_code: int = 0
+    elapsed_s: float = 0.0
+    post_attempted: bool = False
+    action_id: str | None = None
+    action: dict[str, Any] | None = None
+    result_ids: tuple[str, ...] = ()
+    items: list[dict[str, Any]] = field(default_factory=list)
+    diagnostic_documents: list[dict[str, Any]] = field(default_factory=list)
+    unretrieved: list[dict[str, str]] = field(default_factory=list)
+    invalid: list[dict[str, str]] = field(default_factory=list)
+
+    def finish(self, outcome: str, exit_code: int = 0, reason: str | None = None) -> None:
+        self.outcome, self.exit_code, self.reason = outcome, exit_code, reason
+
+    @property
+    def stops_ladder(self) -> bool:
+        return self.outcome in _MULTICAST_STOP_OUTCOMES
+
+
+_MULTICAST_STOP_OUTCOMES = frozenset({
+    "server-busy", "contention-check-failed", "poll-timeout",
+    "action-status-unverified", "submit-indeterminate",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -1010,10 +1105,47 @@ class OTBRRestApiClient:
     def get_commissioner_state(self) -> str:
         return self._request("/node/commissioner/state", accept="application/json", raw=True)
 
-    def get_active_dataset(self, *, plain_text: bool = False, raw: object = _RAW_UNSET) -> Any:
+    def get_active_dataset(
+        self, *, plain_text: bool = False, raw: object = _RAW_UNSET,
+        private: bool = False,
+    ) -> Any:
         raw = self._resolve_raw(raw)
         accept = "text/plain" if plain_text else "application/json"
+        if private:
+            return self._request(
+                "/node/dataset/active", accept=accept, raw=raw, retries=1,
+                same_endpoint=True, private_response=True,
+            )
         return self._request("/node/dataset/active", accept=accept, raw=raw)
+
+    def read_multicast_scope(self, *, require_prefix: bool) -> MulticastScope:
+        dataset = self.get_active_dataset(raw=True, private=True)
+        if not isinstance(dataset, dict):
+            raise OTBRInvalidResponseError("Expected a JSON active dataset")
+        try:
+            prefix = normalize_multicast_mesh_local_prefix(dataset.get("meshLocalPrefix"))
+        except OTBRUsageError as exc:
+            if require_prefix:
+                raise OTBRInvalidResponseError("Active dataset has no valid mesh-local /64 prefix") from exc
+            prefix = None
+
+        ext_pan_id = None
+        ext_pan_id_invalid = False
+        if "extPanId" in dataset:
+            try:
+                ext_pan_id = canonical_ext_pan_id(dataset["extPanId"])
+            except ValueError:
+                ext_pan_id_invalid = True
+        timestamp = dataset.get("activeTimestamp")
+        safe_timestamp: dict[str, int | bool] = {}
+        if isinstance(timestamp, dict):
+            for name in ("seconds", "ticks"):
+                value = timestamp.get(name)
+                if type(value) is int and value >= 0:
+                    safe_timestamp[name] = value
+            if isinstance(timestamp.get("authoritative"), bool):
+                safe_timestamp["authoritative"] = timestamp["authoritative"]
+        return MulticastScope(prefix, ext_pan_id, ext_pan_id_invalid, safe_timestamp)
 
     def set_active_dataset(self, dataset: Mapping[str, Any] | str) -> Any:
         if isinstance(dataset, str):
@@ -1076,9 +1208,15 @@ class OTBRRestApiClient:
             with_meta=with_meta,
         )
 
-    def get_diagnostic(self, diagnostics_id: str, *, raw: object = _RAW_UNSET) -> Any:
+    def get_diagnostic(
+        self, diagnostics_id: str, *, raw: object = _RAW_UNSET,
+        deadline: float | None = None, same_endpoint: bool = False,
+    ) -> Any:
         raw = self._resolve_raw(raw)
-        return self._request(f"/api/diagnostics/{diagnostics_id}", raw=raw)
+        return self._request(
+            f"/api/diagnostics/{diagnostics_id}", raw=raw, deadline=deadline,
+            same_endpoint=same_endpoint,
+        )
 
     def list_actions(
         self,
@@ -1102,6 +1240,7 @@ class OTBRRestApiClient:
         *,
         raw: object = _RAW_UNSET,
         deadline: float | None = None,
+        same_endpoint: bool = False,
     ) -> Any:
         raw = self._resolve_raw(raw)
         return self._request(
@@ -1109,6 +1248,7 @@ class OTBRRestApiClient:
             query=self._build_fields_query(fields),
             raw=raw,
             deadline=deadline,
+            same_endpoint=same_endpoint,
         )
 
     # -----------------------------------------------------------------------
@@ -1145,7 +1285,8 @@ class OTBRRestApiClient:
         self._request("/node", method="DELETE", raw=True)
 
     def enqueue_actions(
-        self, tasks: Sequence[Mapping[str, Any]], *, raw: object = _RAW_UNSET
+        self, tasks: Sequence[Mapping[str, Any]], *, raw: object = _RAW_UNSET,
+        deadline: float | None = None, same_endpoint: bool = False,
     ) -> Any:
         raw = self._resolve_raw(raw)
         payload = {"data": list(tasks)}
@@ -1156,6 +1297,8 @@ class OTBRRestApiClient:
             accept="application/vnd.api+json",
             content_type="application/vnd.api+json",
             raw=raw,
+            deadline=deadline,
+            same_endpoint=same_endpoint,
         )
 
     def enqueue_add_thread_device_task(
@@ -1201,6 +1344,7 @@ class OTBRRestApiClient:
         timeout: int | None = None,
         destination_type: str | None = None,
         raw: object = _RAW_UNSET,
+        deadline: float | None = None,
     ) -> Any:
         raw = self._resolve_raw(raw)
         self._validate_non_empty_string(destination, "destination")
@@ -1215,6 +1359,7 @@ class OTBRRestApiClient:
         return self.enqueue_actions(
             [{"type": "getNetworkDiagnosticTask", "attributes": attributes}],
             raw=raw,
+            **({"deadline": deadline, "same_endpoint": True} if deadline is not None else {}),
         )
 
     def enqueue_reset_network_diag_counter_task(
@@ -1322,6 +1467,8 @@ class OTBRRestApiClient:
         poll_timeout: float = ACTION_POLL_TIMEOUT_DEFAULT,
         raise_on_stopped: bool = True,
         raw: object = _RAW_UNSET,
+        deadline: float | None = None,
+        expected_type: str | None = None,
     ) -> Any:
         """
         Poll GET /api/actions/{action_id} until the action reaches a terminal
@@ -1344,14 +1491,17 @@ class OTBRRestApiClient:
             OTBRActionFailedError: Action stopped or failed (when raise_on_stopped=True).
             OTBRConnectionError, OTBRHTTPError, OTBRInvalidResponseError: propagated.
         """
-        raw = self._resolve_raw(raw)
-        deadline = time.monotonic() + poll_timeout
+        raw = expected_type is not None or self._resolve_raw(raw)
+        deadline = _phase_deadline(poll_timeout, deadline)
         last_action: Any = None
         last_status = "unknown"
 
         while True:
             try:
-                action = self.get_action(action_id, raw=raw, deadline=deadline)
+                if expected_type is None:
+                    action = self.get_action(action_id, raw=raw, deadline=deadline)
+                else:
+                    action = self.get_action(action_id, raw=True, deadline=deadline, same_endpoint=True)
             except OTBRHTTPError as exc:
                 if exc.status_code == 404:
                     raise OTBRActionDisappearedError(
@@ -1376,7 +1526,11 @@ class OTBRRestApiClient:
                     action, dict) else None
                 attrs = data_node.get("attributes", {}) if isinstance(
                     data_node, dict) else {}
-                status = attrs.get("status")
+                if expected_type is not None and (
+                    _multicast_resource_id(data_node, expected_type) != action_id
+                ):
+                    raise OTBRInvalidResponseError("Polled action ID does not match the submission")
+                status = attrs.get("status") if isinstance(attrs, dict) else None
             else:
                 status = action.get("status") if isinstance(
                     action, dict) else None
@@ -1390,12 +1544,14 @@ class OTBRRestApiClient:
                     "server response may be malformed or missing attributes"
                 )
 
-            if status not in ActionStatus.ALL:
+            if not isinstance(status, str) or status not in ActionStatus.ALL:
                 raise OTBRInvalidResponseError(
                     f"Action {action_id} returned unknown status {status!r}: {action!r}"
                 )
 
-            if status in ActionStatus.TERMINAL:
+            if status in ActionStatus.TERMINAL and (
+                expected_type is None or time.monotonic() < deadline
+            ):
                 if raise_on_stopped and status in (ActionStatus.STOPPED, ActionStatus.FAILED):
                     raise OTBRActionFailedError(
                         f"Action {action_id} ended with status '{status}'",
@@ -1482,6 +1638,252 @@ class OTBRRestApiClient:
                 "Action enqueue response has no valid action ID"
             )
         return action_id
+
+    def _multicast_server_busy(self, deadline: float | None) -> bool:
+        document = self._request(
+            "/api/actions", raw=True, retries=1, deadline=deadline, same_endpoint=True,
+        )
+        data = document.get("data") if isinstance(document, dict) else None
+        if not isinstance(data, list):
+            raise OTBRInvalidResponseError("Expected a JSON:API action list")
+        links = document.get("links")
+        # A partial page cannot establish that the diagnostics queue is idle.
+        unverified = links is not None and (not isinstance(links, dict) or bool(links.get("next")))
+        for item in data:
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str) or not item["type"]:
+                unverified = True
+                continue
+            if item["type"] == ActionType.GET_NETWORK_DIAGNOSTIC:
+                attrs = item.get("attributes")
+                status = attrs.get("status") if isinstance(attrs, dict) else None
+                if status in (ActionStatus.PENDING, ActionStatus.ACTIVE):
+                    return True
+                if not isinstance(status, str) or status not in ActionStatus.ALL:
+                    unverified = True
+        if unverified:
+            raise OTBRInvalidResponseError("Cannot verify all network diagnostic action statuses")
+        return False
+
+    def resolve_multicast_options(
+        self, levels: Sequence[tuple[str, Sequence[str | int]]], *,
+        task_timeout: int, poll_interval: float, poll_timeout: float | None,
+        max_results: int,
+    ) -> tuple[list[tuple[str, list[str]]], ActionTimingPolicy]:
+        if type(task_timeout) is not int or not 1 <= task_timeout <= 60:
+            raise OTBRUsageError("task_timeout must be an integer from 1 to 60 seconds")
+        if not math.isfinite(poll_interval) or (
+            poll_timeout is not None and not math.isfinite(poll_timeout)
+        ):
+            raise OTBRUsageError("poll interval and timeout must be finite")
+        if type(max_results) is not int or max_results < 1:
+            raise OTBRUsageError("max_results must be a positive integer")
+        if self.timeout <= 0:
+            raise OTBRUsageError("HTTP timeout must be greater than zero")
+        if not levels or len({name for name, _ in levels}) != len(levels):
+            raise OTBRUsageError("Multicast levels must be nonempty and uniquely named")
+        normalized = [(name, self._normalize_network_diagnostic_types(types)) for name, types in levels]
+        if any(MESH_DIAGNOSTIC_TLVS.intersection(types) for _, types in normalized):
+            raise OTBRUsageError("Mesh diagnostic TLVs are not supported for multicast")
+        timing = ActionTimingPolicy.resolve(
+            task_timeout=task_timeout, poll_interval=poll_interval, poll_timeout=poll_timeout,
+        )
+        if not math.isfinite(timing.poll_timeout):
+            raise OTBRUsageError("Derived poll timeout must be finite")
+        return normalized, timing
+
+    def fetch_multicast_diagnostics(
+        self, group: str, *, types: Sequence[str | int],
+        task_timeout: int = DIAGNOSTICS_DEFAULT_TASK_TIMEOUT,
+        poll_interval: float = DIAGNOSTICS_DEFAULT_POLL_INTERVAL,
+        poll_timeout: float | None = None,
+        max_results: int = MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+        deadline: float | None = None, level: str = "custom",
+    ) -> MulticastLevelResult:
+        """Check contention, submit once, and read the diagnostic references of one action."""
+        validate_tmf_multicast_group(group)
+        levels, timing = self.resolve_multicast_options(
+            [(level, types)], task_timeout=task_timeout, poll_interval=poll_interval,
+            poll_timeout=poll_timeout, max_results=max_results,
+        )
+        result = MulticastLevelResult(level, levels[0][1])
+        started = time.monotonic()
+        try:
+            self._collect_multicast_level(group, timing, max_results, deadline, result)
+        finally:
+            result.elapsed_s = time.monotonic() - started
+        return result
+
+    def _collect_multicast_level(
+        self, group: str, timing: ActionTimingPolicy, max_results: int,
+        deadline: float | None, result: MulticastLevelResult,
+    ) -> None:
+        try:
+            if self._multicast_server_busy(deadline):
+                result.finish("server-busy", 4, "A diagnostic action is pending or active")
+                return
+        except OTBRClientError as exc:
+            result.finish("contention-check-failed", exit_code_for_rest_exception(exc), str(exc))
+            return
+
+        poll_deadline = _phase_deadline(timing.poll_timeout, deadline)
+        if time.monotonic() >= poll_deadline:
+            result.finish("contention-check-failed", 3, "Deadline expired before submission")
+            return
+        result.post_attempted = True
+        try:
+            enqueued = self.enqueue_get_network_diagnostic_task(
+                destination=group, destination_type=DestinationType.IPV6, types=result.types,
+                timeout=timing.task_timeout, raw=True, deadline=poll_deadline,
+            )
+            data = enqueued.get("data") if isinstance(enqueued, dict) else None
+            if not isinstance(data, list) or len(data) != 1:
+                raise OTBRInvalidResponseError("Expected exactly one submitted diagnostic action")
+            action_id = _multicast_resource_id(data[0], ActionType.GET_NETWORK_DIAGNOSTIC)
+        except OTBRClientError as exc:
+            rejected = isinstance(exc, OTBRHTTPError) and exc.status_code == 422
+            result.finish(
+                "server-rejected" if rejected else "submit-indeterminate",
+                exit_code_for_rest_exception(exc), str(exc),
+            )
+            return
+        result.action_id = action_id
+        try:
+            result.action = self.wait_for_action(
+                action_id, poll_interval=timing.poll_interval, poll_timeout=timing.poll_timeout,
+                raw=True, deadline=poll_deadline, expected_type=ActionType.GET_NETWORK_DIAGNOSTIC,
+            )
+        except OTBRActionTimeoutError as exc:
+            result.finish("poll-timeout", 5, str(exc))
+            return
+        except OTBRActionFailedError as exc:
+            result.action = exc.action
+            result.finish(f"action-{exc.status}", 4, str(exc))
+            return
+        except OTBRClientError as exc:
+            result.finish("action-status-unverified", exit_code_for_rest_exception(exc), str(exc))
+            return
+
+        try:
+            refs = extract_action_result_ids(result.action)
+            if refs.kind != "many":
+                raise OTBRInvalidResponseError(f"Expected a to-many result, got {refs.kind}")
+        except OTBRInvalidResponseError as exc:
+            result.finish("unexpected-result-shape", 5, str(exc))
+            return
+        result.result_ids = refs.ids
+        if not refs.ids:
+            result.finish("completed-empty")
+            return
+        self._retrieve_multicast_results(
+            result, max_results, _phase_deadline(_MULTICAST_RETRIEVAL_TIMEOUT, deadline),
+        )
+        if not result.items:
+            result.finish("results-unavailable", 5, "No usable diagnostic was retrieved")
+        else:
+            result.finish("partial" if result.unretrieved or result.invalid else "completed")
+
+    def _retrieve_multicast_results(
+        self, result: MulticastLevelResult, max_results: int, deadline: float,
+    ) -> None:
+        seen_addresses: set[str] = set()
+        for index, result_id in enumerate(result.result_ids):
+            if index >= max_results:
+                reason = "max-results-reached"
+            elif time.monotonic() >= deadline:
+                reason = "retrieval-budget-exhausted"
+            else:
+                try:
+                    document = self.get_diagnostic(
+                        result_id, raw=True, deadline=deadline, same_endpoint=True,
+                    )
+                except OTBRHTTPError as exc:
+                    reason = "result-missing" if exc.status_code == 404 else f"http-{exc.status_code}"
+                except OTBRConnectionError:
+                    reason = "retrieval-budget-exhausted" if time.monotonic() >= deadline else "connection-error"
+                except OTBRInvalidResponseError:
+                    result.invalid.append({"id": result_id, "reason": "invalid-response"})
+                    continue
+                else:
+                    if time.monotonic() >= deadline:
+                        reason = "retrieval-budget-exhausted"
+                    else:
+                        self._add_multicast_diagnostic(result, result_id, document, seen_addresses)
+                        continue
+            result.unretrieved.append({"id": result_id, "reason": reason})
+
+    def _add_multicast_diagnostic(
+        self, result: MulticastLevelResult, result_id: str, document: Any,
+        seen_addresses: set[str],
+    ) -> None:
+        data = document.get("data") if isinstance(document, dict) else None
+        try:
+            if _multicast_resource_id(data, DiagnosticType.NETWORK_DIAGNOSTICS) != result_id:
+                raise OTBRInvalidResponseError("Diagnostic ID does not match the action reference")
+        except OTBRInvalidResponseError:
+            result.invalid.append({"id": result_id, "reason": "unexpected-diagnostic-resource"})
+            return
+        item = self._flatten_jsonapi_item(data)
+        address = _usable_ext_address(item.get(DIAG_TLV_EXT_ADDRESS))
+        rloc = _parse_rloc16(item.get(DIAG_TLV_RLOC16))
+        if address is None or is_placeholder_ext_address(address):
+            reason = "invalid-ext-address"
+        elif rloc is None or rloc == 0xFFFF:
+            reason = "invalid-rloc16"
+        elif address in seen_addresses:
+            reason = "duplicate-identity"
+        else:
+            seen_addresses.add(address)
+            item.update(
+                id=result_id, type=DiagnosticType.NETWORK_DIAGNOSTICS, extAddress=address,
+                rloc16Form="child-form" if rloc & _RLOC16_CHILD_MASK else "router-form",
+            )
+            if DIAG_TLV_EUI in item:
+                eui = item[DIAG_TLV_EUI]
+                if not isinstance(eui, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", eui):
+                    result.invalid.append({"id": result_id, "reason": "invalid-eui"})
+                    del item[DIAG_TLV_EUI]
+                    del data["attributes"][DIAG_TLV_EUI]
+                else:
+                    item[DIAG_TLV_EUI] = eui.lower()
+            result.items.append(item)
+            result.diagnostic_documents.append(document)
+            return
+        result.invalid.append({"id": result_id, "reason": reason})
+
+    def fetch_multicast_diagnostics_ladder(
+        self, group: str, *,
+        levels: Sequence[tuple[str, Sequence[str | int]]] = MULTICAST_DIAGNOSTIC_TLV_LADDER,
+        task_timeout: int = DIAGNOSTICS_DEFAULT_TASK_TIMEOUT,
+        poll_interval: float = DIAGNOSTICS_DEFAULT_POLL_INTERVAL,
+        poll_timeout: float | None = None,
+        max_results: int = MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+        deadline: float | None = None,
+        on_start: Callable[[str, list[str]], None] | None = None,
+        on_end: Callable[[MulticastLevelResult], None] | None = None,
+    ) -> list[MulticastLevelResult]:
+        normalized, _ = self.resolve_multicast_options(
+            levels, task_timeout=task_timeout, poll_interval=poll_interval,
+            poll_timeout=poll_timeout, max_results=max_results,
+        )
+        results: list[MulticastLevelResult] = []
+        stop = None
+        for name, types in normalized:
+            if stop is not None:
+                result = MulticastLevelResult(name, types, reason=stop)
+            else:
+                if on_start is not None:
+                    on_start(name, types)
+                result = self.fetch_multicast_diagnostics(
+                    group, level=name, types=types, task_timeout=task_timeout,
+                    poll_interval=poll_interval, poll_timeout=poll_timeout,
+                    max_results=max_results, deadline=deadline,
+                )
+                if result.stops_ladder:
+                    stop = result.outcome
+            results.append(result)
+            if on_end is not None:
+                on_end(result)
+        return results
 
     # -----------------------------------------------------------------------
     # Device Collection Workflow Methods
@@ -1768,6 +2170,8 @@ class OTBRRestApiClient:
         children_fetch_detail: bool = False,
         child_retry_enabled: bool = True,
         children_expand_by_rloc: bool = False,
+        multicast_coverage: MulticastCoverage | None = None,
+        prior_child_rloc_owners: Mapping[int, str] | None = None,
         on_progress: Callable[[int, int, str, float, str], None] | None = None,
         on_rejected_progress: Callable[[object, float, str], None] | None = None,
         on_checkpoint: Callable[[list[Any], int, int, str, str], None] | None = None,
@@ -1794,6 +2198,12 @@ class OTBRRestApiClient:
                                      uncovered children from current-run parent
                                      childTable entries by RLOC16. Requires
                                      destination_type 'extended'.
+            multicast_coverage: Same-run multicast replies; devices and
+                                expansion targets they satisfy are not queried.
+            prior_child_rloc_owners: Child RLOC16 to extAddress from the previous
+                                saved sweep; a failed RLOC target whose prior
+                                child was collected this run at another RLOC16
+                                is recorded as relocated, not unresolved.
             raw: Return raw diagnostic envelopes.
 
         Returns:
@@ -1834,6 +2244,18 @@ class OTBRRestApiClient:
         if cleared_diagnostics:
             self.delete_all_diagnostics()
 
+        if multicast_coverage is not None and (
+            raw is True or child_collection_policy != "mode-aware"
+        ):
+            raise OTBRUsageError(
+                "multicast_coverage requires flattened output and the mode-aware child policy"
+            )
+        inventory_rloc: dict[str, int | None] = {}
+        if multicast_coverage is not None:
+            for device in device_ids:
+                if isinstance(device, Mapping) and isinstance(device.get("id"), str):
+                    inventory_rloc[device["id"].lower()] = _parse_rloc16(device.get("rloc16"))
+
         total = len(normalized_devices)
         for idx, (device_id, role, mode, ml_eid_iid) in enumerate(
             normalized_devices, start=1
@@ -1844,6 +2266,18 @@ class OTBRRestApiClient:
             attempt_errors: list[dict[str, Any]] = []
             legacy_mode_metadata: dict[str, Any] = {}
             try:
+                covered = self._multicast_covered_device(
+                    multicast_coverage, device_id, role, mode,
+                    inventory_rloc.get(device_id.lower()),
+                    require_child_table=children_expand_by_rloc,
+                    fast=children_fetch_fast, detail=children_fetch_detail,
+                )
+                if covered is not None:
+                    item, record = covered
+                    results.append(item)
+                    record["elapsed"] = time.monotonic() - t_start
+                    device_results.append(record)
+                    continue
                 if _has_unresolved_extended_iid(ml_eid_iid, destination_type):
                     status = "skipped"
                     record = {
@@ -2135,6 +2569,8 @@ class OTBRRestApiClient:
                 children_fetch_fast=children_fetch_fast,
                 children_fetch_detail=children_fetch_detail,
                 child_retry_enabled=child_retry_enabled,
+                multicast_coverage=multicast_coverage,
+                prior_child_rloc_owners=prior_child_rloc_owners,
                 on_progress=on_progress,
                 on_checkpoint=on_checkpoint,
                 on_pass_checkpoint=on_pass_checkpoint,
@@ -2168,6 +2604,48 @@ class OTBRRestApiClient:
             outcome["childrenExpansion"] = expansion
         return reconcile_rest_diagnostics(outcome)
 
+    @staticmethod
+    def _multicast_covered_device(
+        coverage: MulticastCoverage | None, device_id: str, role: str | None,
+        mode: object, inventory_rloc: int | None, *,
+        require_child_table: bool, fast: bool, detail: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if coverage is None or role is None:
+            return None
+        extra: dict[str, Any] = {}
+        if role in ("router", "leader"):
+            record = coverage.router_record(device_id, require_child_table=require_child_table)
+        elif role == "child":
+            classification, _warning = _classify_child_mode(mode)
+            record = coverage.child_record(device_id, classification, fast=fast, detail=detail)
+            extra = {
+                "deviceMode": dict(mode) if isinstance(mode, Mapping) else mode,
+                "modeClassification": classification,
+                "policy": "mode-aware",
+            }
+        else:
+            return None
+        if record is None or (
+            inventory_rloc is not None and _parse_rloc16(record.get(DIAG_TLV_RLOC16)) != inventory_rloc
+        ):
+            return None
+        item = coverage.item(record)
+        return item, {
+            "deviceId": device_id,
+            "role": role,
+            **extra,
+            "status": "completed",
+            "coverageResult": "multicast-satisfied",
+            "multicastCoverage": item["collection"],
+            "diagnosticId": item["id"],
+            "attempts": 0,
+            "attemptedTypes": [],
+            "successfulTypes": None,
+            "fallbackRecovered": False,
+            "attemptErrors": [],
+            "created": item.get("created"),
+        }
+
     def _expand_children_by_rloc(
         self,
         results: list[Any],
@@ -2193,10 +2671,33 @@ class OTBRRestApiClient:
             Callable[[list[Any], int, int, str, str], None] | None
         ),
         raw: object,
+        multicast_coverage: MulticastCoverage | None = None,
+        prior_child_rloc_owners: Mapping[int, str] | None = None,
     ) -> dict[str, Any]:
         targets, issues, parent_count = _derive_child_rloc_targets(
             results, device_results
         )
+        multicast_targets: set[int] = set()
+        if multicast_coverage is not None:
+            collected = {
+                _usable_ext_address(_diagnostic_identity_view(item).get("extAddress")) for item in results
+            }
+            for target in targets:
+                if target.status is not None:
+                    continue
+                owner = multicast_coverage.rloc_owner(target.rloc16)
+                if owner is None or owner in collected:
+                    continue
+                classification, _warning = _classify_child_mode(target.child_mode)
+                record = multicast_coverage.child_record(
+                    owner, classification, fast=children_fetch_fast, detail=children_fetch_detail,
+                )
+                if record is not None:
+                    results.append(multicast_coverage.item(record))
+                    collected.add(owner)
+                    target.status = "covered"
+                    target.covered_ext_address = owner
+                    multicast_targets.add(target.rloc16)
         stop_reason: str | None = None
         if _base_sweep_has_unresolved_action(device_results):
             stop_reason = "unresolved_prior_action"
@@ -2283,9 +2784,37 @@ class OTBRRestApiClient:
                 if on_checkpoint is not None:
                     on_checkpoint(results, idx, total, label, status)
 
+        if prior_child_rloc_owners:
+            for target in queue:
+                record = records.get(target.rloc16)
+                if record is not None and record["status"] in {"failed", "invalid_response"}:
+                    relocated = self._relocated_child(target, prior_child_rloc_owners, results)
+                    if relocated is not None:
+                        record["relocatedTo"] = relocated
+                        logging.info(
+                            "Child RLOC %s failed, but its prior child %s was collected at %s",
+                            target.destination, relocated["extAddress"], relocated["rloc16"],
+                        )
+
         target_results: list[dict[str, Any]] = []
         for target in targets:
-            if target.status == "covered":
+            if target.status == "covered" and target.rloc16 in multicast_targets:
+                item = next(
+                    entry for entry in results
+                    if isinstance(entry, Mapping) and entry.get("extAddress") == target.covered_ext_address
+                )
+                target_results.append(
+                    self._rloc_target_record(
+                        target,
+                        status="covered",
+                        reasonCode="multicast_satisfied",
+                        coverageResult="multicast-satisfied",
+                        multicastCoverage=item["collection"],
+                        extAddress=target.covered_ext_address,
+                        attempts=0,
+                    )
+                )
+            elif target.status == "covered":
                 target_results.append(
                     self._rloc_target_record(
                         target,
@@ -2312,7 +2841,7 @@ class OTBRRestApiClient:
             "enabled": True,
             "partial": bool(issues)
             or any(
-                record["status"] not in {"completed", "covered"}
+                not _expansion_target_resolved(record)
                 for record in target_results
             ),
             "parentCount": parent_count,
@@ -2326,9 +2855,35 @@ class OTBRRestApiClient:
             "coveredCount": sum(
                 record["status"] == "covered" for record in target_results
             ),
+            "relocatedCount": sum("relocatedTo" in record for record in target_results),
             "results": target_results,
             "issues": issues,
         }
+
+    @staticmethod
+    def _relocated_child(
+        target: _RlocExpansionTarget,
+        prior_owners: Mapping[int, str],
+        results: Sequence[Any],
+    ) -> dict[str, str] | None:
+        """Return the prior child's new location when this run collected it elsewhere."""
+        prior = prior_owners.get(target.rloc16)
+        classification, _warning = _classify_child_mode(target.child_mode)
+        if prior is None or classification == "unknown":
+            return None
+        matches = []
+        for item in results:
+            view = _diagnostic_identity_view(item)
+            if _usable_ext_address(view.get("extAddress")) == prior:
+                matches.append(view)
+        if len(matches) != 1:
+            return None
+        rloc = _parse_rloc16(matches[0].get(DIAG_TLV_RLOC16))
+        if rloc is None or rloc == target.rloc16 or not rloc & _RLOC16_CHILD_MASK:
+            return None
+        if _classify_child_mode(matches[0].get("mode"))[0] != classification:
+            return None
+        return {"extAddress": prior, "rloc16": _format_rloc16(rloc)}
 
     @staticmethod
     def _rloc_target_record(
@@ -3313,6 +3868,8 @@ class OTBRRestApiClient:
         retries: int | None = None,
         retryable: bool | None = None,
         deadline: float | None = None,
+        same_endpoint: bool = False,
+        private_response: bool = False,
     ) -> Any:
         url = self._build_url(path, query)
         body = self._encode_body(data, content_type)
@@ -3348,7 +3905,8 @@ class OTBRRestApiClient:
             last_exc_body = b""
             try:
                 request_timeout = self._request_timeout(timeout, deadline)
-                with urlopen(request, timeout=request_timeout) as response:
+                open_request = _open_same_endpoint if same_endpoint else urlopen
+                with open_request(request, timeout=request_timeout) as response:
                     response_body = response.read()
                     media_type = self._parse_media_type(
                         response.headers.get("Content-Type")
@@ -3358,10 +3916,10 @@ class OTBRRestApiClient:
                     logging.debug(
                         "HTTP Response: status=%s, headers=%s, body_len=%s",
                         response.status,
-                        dict(response.headers),
+                        "<private>" if private_response else dict(response.headers),
                         len(response_body),
                     )
-                    if response_body:
+                    if response_body and not private_response:
                         logging.debug(
                             "HTTP Response body: %s",
                             self._response_body_for_logging(
@@ -3388,7 +3946,8 @@ class OTBRRestApiClient:
                 )
                 try:
                     try:
-                        last_exc_body = exc.read()
+                        if not same_endpoint:
+                            last_exc_body = exc.read()
                     except _BODY_READ_ERRORS as read_error:
                         logging.warning(
                             "HTTP error body unavailable: method=%s endpoint=%s status=%s "
@@ -3407,7 +3966,7 @@ class OTBRRestApiClient:
                 logging.debug(
                     "HTTP Error Response: status=%s, headers=%s, body_len=%s, retry=%s",
                     exc.code,
-                    dict(exc.headers),
+                    "<private>" if private_response else dict(exc.headers),
                     len(last_exc_body),
                     can_retry,
                 )
@@ -3423,6 +3982,8 @@ class OTBRRestApiClient:
                         ),
                     )
                 if not can_retry:
+                    if same_endpoint:
+                        raise OTBRHTTPError(exc.code, "OTBR request failed", url) from None
                     raise self._build_http_error(exc, url, last_exc_body) from exc
                 logging.warning(
                     "HTTP %d on attempt %d/%d for %s; retrying",
@@ -3458,6 +4019,8 @@ class OTBRRestApiClient:
                 time.sleep(delay)
 
         if isinstance(last_exc, HTTPError):
+            if same_endpoint:
+                raise OTBRHTTPError(last_exc.code, "OTBR request failed", url) from None
             raise self._build_http_error(last_exc, url, last_exc_body) from last_exc
         raise OTBRConnectionError(
             f"Failed to reach OTBR API at {url}: {type(last_exc).__name__}"
@@ -3707,11 +4270,13 @@ class OTBRRestApiClient:
         destination_type: str | None = None,
     ) -> dict[str, Any]:
         self._validate_non_empty_string(destination, "destination")
-        if destination_type:
+        if destination_type == DestinationType.IPV6:
+            _unscoped_ipv6_address(destination)
+        elif destination_type:
             if destination_type not in self._DEST_TYPE_LENGTHS:
                 raise OTBRUsageError(
                     "destination_type must be one of "
-                    f"{sorted(self._DEST_TYPE_LENGTHS)!r}"
+                    f"{sorted((*self._DEST_TYPE_LENGTHS, DestinationType.IPV6))!r}"
                 )
             expected = self._DEST_TYPE_LENGTHS[destination_type]
             if len(destination) != expected:
@@ -3773,6 +4338,276 @@ class OTBRRestApiClient:
             return int(value)
         except (TypeError, ValueError):
             return None
+
+
+def _phase_deadline(seconds: float, outer_deadline: float | None) -> float:
+    deadline = time.monotonic() + seconds
+    return min(deadline, outer_deadline) if outer_deadline is not None else deadline
+
+
+def _unscoped_ipv6_address(address: str) -> ipaddress.IPv6Address:
+    try:
+        if isinstance(address, str) and "%" not in address:
+            return ipaddress.IPv6Address(address)
+    except ipaddress.AddressValueError as exc:
+        raise OTBRUsageError("Destination must be an IPv6 address without a zone ID") from exc
+    raise OTBRUsageError("Destination must be an IPv6 address without a zone ID")
+
+
+def validate_tmf_multicast_group(address: str) -> str:
+    """Validate link-local or realm-local TMF multicast addressing."""
+    parsed = _unscoped_ipv6_address(address)
+    octets = parsed.packed
+    flags, scope = octets[1] >> 4, octets[1] & 0x0F
+    prefix_based = bool(flags & 0x2)
+    if (
+        not parsed.is_multicast or scope not in (2, 3) or flags & 0xC
+        or (prefix_based and (not flags & 0x1 or octets[2] != 0 or octets[3] > 64))
+        or not any(octets[12:] if prefix_based else octets[2:])
+    ):
+        raise OTBRUsageError("Destination must be a valid TMF multicast group")
+    return address
+
+
+def normalize_multicast_mesh_local_prefix(value: object) -> str:
+    try:
+        return str(parse_mesh_local_network(value))
+    except ValueError as exc:
+        raise OTBRUsageError("Expected a valid mesh-local /64 prefix") from exc
+
+
+def build_all_thread_nodes_group(mesh_local_prefix: str) -> str:
+    try:
+        return validate_tmf_multicast_group(all_thread_nodes_group(parse_mesh_local_network(mesh_local_prefix)))
+    except ValueError as exc:
+        raise OTBRUsageError("Expected a valid mesh-local /64 prefix") from exc
+
+
+def _multicast_resource_id(resource: Any, resource_type: str) -> str:
+    if not isinstance(resource, dict) or resource.get("type") != resource_type:
+        raise OTBRInvalidResponseError(f"Expected a {resource_type} resource")
+    value = resource.get("id")
+    try:
+        if isinstance(value, str):
+            return str(UUID(value))
+    except ValueError as exc:
+        raise OTBRInvalidResponseError(f"Invalid {resource_type} resource ID") from exc
+    raise OTBRInvalidResponseError(f"Missing {resource_type} resource ID")
+
+
+def extract_action_result_ids(action: Any) -> ActionResultRefs:
+    action = action.get("data", action) if isinstance(action, dict) else None
+    relationships = action.get("relationships") if isinstance(action, dict) else None
+    if relationships is None:
+        return ActionResultRefs("absent")
+    if not isinstance(relationships, dict):
+        raise OTBRInvalidResponseError("Invalid action relationships")
+    result = relationships.get("result")
+    if result is None:
+        return ActionResultRefs("absent")
+    if not isinstance(result, dict):
+        raise OTBRInvalidResponseError("Invalid action result relationship")
+    data = result.get("data")
+    if data is None:
+        return ActionResultRefs("absent")
+    if isinstance(data, dict):
+        result_id = data.get("id")
+        return ActionResultRefs("one", (result_id,) if isinstance(result_id, str) and result_id else ())
+    if not isinstance(data, list):
+        raise OTBRInvalidResponseError("Invalid action result linkage")
+    ids = tuple(_multicast_resource_id(ref, "diagnostics") for ref in data)
+    if len(set(ids)) != len(ids):
+        raise OTBRInvalidResponseError("Duplicate diagnostic reference in action result")
+    return ActionResultRefs("many", ids)
+
+
+def merge_multicast_ladder_results(level_results: Sequence[MulticastLevelResult]) -> dict[str, Any]:
+    merged: dict[str, dict[str, Any]] = {}
+    observations: dict[int, dict[str, None]] = {}
+    conflicts: list[dict[str, Any]] = []
+    ladder: list[dict[str, Any]] = []
+    for level in level_results:
+        items = level.items if level.outcome in ("completed", "partial") else []
+        new_responders = 0
+        for item in items:
+            address, result_id = item["extAddress"], item["id"]
+            rloc = _parse_rloc16(item["rloc16"])
+            if rloc is not None:
+                observations.setdefault(rloc, {})[address] = None
+            if address not in merged:
+                merged[address] = {**item, "multicast": {"levels": [], "diagnosticIds": {}, "conflicts": []}}
+                new_responders += 1
+            row = merged[address]
+            evidence = row["multicast"]
+            evidence["levels"].append(level.level)
+            evidence["diagnosticIds"][level.level] = result_id
+            for key, reason, differs in (
+                ("rloc16", "rloc16-changed", _parse_rloc16(row["rloc16"]) != rloc),
+                ("eui", "eui-conflict", bool(row.get("eui") and item.get("eui") and row["eui"] != item["eui"])),
+            ):
+                if differs:
+                    conflict = {
+                        "reason": reason, "extAddress": address, "level": level.level,
+                        "diagnosticId": result_id, "retained": row[key], "observed": item[key],
+                    }
+                    evidence["conflicts"].append(conflict)
+                    conflicts.append(conflict)
+            for key, value in item.items():
+                if value_is_empty(row.get(key)) and not value_is_empty(value):
+                    row[key] = value
+        ladder.append({
+            "level": level.level, "types": level.types, "actionId": level.action_id,
+            "postAttempted": level.post_attempted, "outcome": level.outcome,
+            "reason": level.reason, "exitCode": level.exit_code, "elapsedS": level.elapsed_s,
+            "resultIds": list(level.result_ids), "resultCount": len(level.result_ids),
+            "validCount": len(items), "newResponders": new_responders,
+            "euiCount": sum("eui" in item for item in items),
+            "unretrieved": level.unretrieved, "invalid": level.invalid,
+        })
+    for rloc, addresses in observations.items():
+        if len(addresses) > 1:
+            conflict = {"reason": "identity-conflict", "rloc16": _format_rloc16(rloc),
+                        "extAddresses": list(addresses)}
+            conflicts.append(conflict)
+            for address in addresses:
+                merged[address]["multicast"]["conflicts"].append(conflict)
+    return {
+        "items": list(merged.values()), "ladder": ladder, "conflicts": conflicts,
+        "mergedCount": len(merged), "mergedEuiCount": sum("eui" in item for item in merged.values()),
+    }
+
+
+MULTICAST_HYBRID_FF03_LEVELS: tuple[tuple[str, list[str]], ...] = (
+    ("A1", RECOMMENDED_DIAGNOSTIC_TLVS),
+    ("A2", ROUTER_MEDIUM_DIAGNOSTIC_TLVS),
+)
+# CLI parity: a router reply with more than this many TLVs skips its unicast query.
+MULTICAST_HYBRID_ROUTER_MIN_TLVS = 3
+_MODE_FIELDS = ("fullThreadDevice", "rxOnWhenIdle", "fullNetworkData")
+_TLV_FIELD_NAMES = frozenset(_NETWORK_DIAGNOSTIC_TYPE_IDS.values())
+
+
+def _valid_ipv6_list(value: object) -> bool:
+    if not isinstance(value, list) or not value:
+        return False
+    try:
+        for address in value:
+            if not isinstance(address, str):
+                return False
+            ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
+
+
+@dataclass
+class MulticastCoverage:
+    """Same-run multicast replies that may replace unicast diagnostic queries."""
+
+    records: dict[str, dict[str, Any]]
+    ff03_fields: dict[str, frozenset[str]]
+    action_ids: dict[str, str]
+    conflicted: frozenset[str]
+    by_rloc: dict[int, str]
+
+    def _record(self, ext: object, *, router: bool) -> dict[str, Any] | None:
+        address = _usable_ext_address(ext)
+        record = self.records.get(address) if address is not None else None
+        if record is None or address in self.conflicted:
+            return None
+        rloc = _parse_rloc16(record.get(DIAG_TLV_RLOC16))
+        if rloc is None or bool(rloc & _RLOC16_CHILD_MASK) == router:
+            return None
+        return record
+
+    def router_record(self, ext: object, *, require_child_table: bool) -> dict[str, Any] | None:
+        """Return a router record with enough ff03 (not ff33) TLVs, matching the CLI rule."""
+        record = self._record(ext, router=True)
+        if record is None:
+            return None
+        if len(self.ff03_fields.get(record["extAddress"], ())) <= MULTICAST_HYBRID_ROUTER_MIN_TLVS:
+            return None
+        if require_child_table and not isinstance(record.get(DIAG_TLV_CHILD_TABLE), list):
+            return None
+        return record
+
+    def child_record(
+        self, ext: object, mode_classification: str, *, fast: bool, detail: bool,
+    ) -> dict[str, Any] | None:
+        """Return a child record holding every field of the mode-aware pass it replaces."""
+        record = self._record(ext, router=False)
+        if record is None or mode_classification not in ("mtd", "ftd"):
+            return None
+        mode = record.get(DIAG_TLV_MODE)
+        if not isinstance(mode, Mapping) or any(type(mode.get(key)) is not bool for key in _MODE_FIELDS):
+            return None
+        if not _valid_ipv6_list(record.get(DIAG_TLV_IPV6_ADDRESSES)):
+            return None
+        if mode_classification == "mtd":
+            return record if fast and not detail else None
+        fields = self.ff03_fields.get(record["extAddress"], frozenset())
+        if DIAG_TLV_MAC_COUNTERS not in fields or not isinstance(record.get(DIAG_TLV_MAC_COUNTERS), Mapping):
+            return None
+        return record
+
+    def rloc_owner(self, rloc16: int) -> str | None:
+        return self.by_rloc.get(rloc16)
+
+    def item(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Return the diagnostic item with additive collection provenance."""
+        evidence = record["multicast"]
+        item = {key: value for key, value in record.items() if key not in ("multicast", "rloc16Form")}
+        item["collection"] = {
+            "stages": list(evidence["levels"]),
+            "actionIds": {level: self.action_ids[level] for level in evidence["levels"] if level in self.action_ids},
+            "diagnosticIds": dict(evidence["diagnosticIds"]),
+        }
+        return item
+
+
+def build_multicast_coverage(level_results: Sequence[MulticastLevelResult]) -> MulticastCoverage:
+    """Merge ff03 (A*) and ff33 (L*) levels; only A* fields count toward router TLV coverage."""
+    merged = merge_multicast_ladder_results(level_results)
+    records = {item["extAddress"]: item for item in merged["items"]}
+    ff03_fields: dict[str, set[str]] = {}
+    for level in level_results:
+        if not level.level.startswith("A") or level.outcome not in ("completed", "partial"):
+            continue
+        for item in level.items:
+            ff03_fields.setdefault(item["extAddress"], set()).update(
+                name for name in _TLV_FIELD_NAMES if item.get(name) is not None
+            )
+    conflicted = frozenset(
+        address for address, record in records.items() if record["multicast"]["conflicts"]
+    )
+    owners: dict[int, set[str]] = {}
+    for address, record in records.items():
+        rloc = _parse_rloc16(record.get(DIAG_TLV_RLOC16))
+        if rloc is not None:
+            owners.setdefault(rloc, set()).add(address)
+    return MulticastCoverage(
+        records=records,
+        ff03_fields={address: frozenset(names) for address, names in ff03_fields.items()},
+        action_ids={level.level: level.action_id for level in level_results if level.action_id},
+        conflicted=conflicted,
+        by_rloc={
+            rloc: next(iter(addresses)) for rloc, addresses in owners.items()
+            if len(addresses) == 1 and not addresses & conflicted
+        },
+    )
+
+
+def build_prior_child_rloc_owners(payload: object) -> dict[int, str]:
+    """Map unique child RLOC16 values to extAddress from a saved fetch-all payload."""
+    items = payload.get("items") if isinstance(payload, Mapping) else payload
+    owners: dict[int, set[str]] = {}
+    for item in items if isinstance(items, list) else []:
+        view = _diagnostic_identity_view(item)
+        address = _usable_ext_address(view.get("extAddress"))
+        rloc = _parse_rloc16(view.get(DIAG_TLV_RLOC16))
+        if address is not None and rloc is not None and rloc & _RLOC16_CHILD_MASK:
+            owners.setdefault(rloc, set()).add(address)
+    return {rloc: next(iter(addresses)) for rloc, addresses in owners.items() if len(addresses) == 1}
 
 
 def extract_action_result_id(action: Any) -> str | None:
@@ -3937,7 +4772,7 @@ def add_common_rest_client_args(parser) -> None:
         ),
     )
     parser.add_argument(
-        "--base-url",
+        "--base-url", "--url",
         help="Override host/port with a full base URL (e.g., http://10.0.0.1:8081)",
     )
     parser.add_argument(

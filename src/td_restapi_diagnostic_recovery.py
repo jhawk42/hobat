@@ -319,6 +319,20 @@ def _field_availability(
     return fields
 
 
+def _expansion_target_resolved(record: object) -> bool:
+    """True when an RLOC target completed, was covered, or its child was collected after moving."""
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("effectiveStatus", record.get("status")) in {"completed", "covered"}:
+        return True
+    relocated = record.get("relocatedTo")
+    return (
+        record.get("status") in {"failed", "invalid_response"}
+        and isinstance(relocated, Mapping)
+        and _usable_ext_address(relocated.get("extAddress")) is not None
+    )
+
+
 def _original_status(record: Mapping[str, Any]) -> object:
     if "originalStatus" in record:
         return record["originalStatus"]
@@ -973,7 +987,7 @@ def reconcile_rest_diagnostics(
                 unresolved.append({"reasonCode": "malformed-expansion-target"})
                 continue
             status = record.get("effectiveStatus", record.get("status"))
-            if status not in {"completed", "covered"}:
+            if not _expansion_target_resolved(record):
                 unresolved.append({
                     "deviceId": str(record.get("extAddress") or record.get("destination") or ""),
                     "reasonCode": str(record.get("reasonCode") or "incomplete-expansion-target"),
@@ -992,7 +1006,8 @@ def reconcile_rest_diagnostics(
                     if isinstance(issue, Mapping) else "malformed-expansion-issue",
                 })
         original_target_partial = any(
-            not isinstance(item, Mapping) or item.get("status") not in {"completed", "covered"}
+            not _expansion_target_resolved({"status": item.get("status"), "relocatedTo": item.get("relocatedTo")})
+            if isinstance(item, Mapping) else True
             for item in expansion_results
         )
         expansion_partial = (
@@ -1000,7 +1015,7 @@ def reconcile_rest_diagnostics(
             or type(expansion.get("partial")) is not bool
             or not isinstance(issues, list) or bool(issues)
             or (original_partial and not original_target_partial and not issues)
-            or any(not isinstance(item, Mapping) or item.get("effectiveStatus", item.get("status")) not in {"completed", "covered"} for item in expansion_results)
+            or any(not _expansion_target_resolved(item) for item in expansion_results)
         )
         if expansion_partial != original_partial:
             expansion["originalPartial"] = original_partial

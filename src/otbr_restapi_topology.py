@@ -18,8 +18,12 @@ from otbr_restapi_diagnostics import (
     _apply_border_router_enrichment,
     _apply_mac_enrichment,
     _apply_time_stats_enrichment,
+    _default_multicast_hybrid,
+    _hybrid_summary,
     _has_unresolved_iid_skip,
+    _load_prior_child_rloc_owners,
     _log_diagnostic_facts,
+    _run_multicast_hybrid,
     _write_event,
     _write_guard_affected_outcome,
     _write_checkpoint_best_effort,
@@ -31,7 +35,7 @@ from otbr_restapi_diagnostics import (
 )
 from otbr_restapi_mesh_diagnostics import filter_router_device_ids
 from otbr_restapi_util import (
-    DestinationType, MESH_DIAGNOSTIC_TLVS, OTBRRestApiClient,
+    DestinationType, MESH_DIAGNOSTIC_TLVS, OTBRRestApiClient, OTBRUsageError,
     RLOC_EXPANSION_PROGRESS_PREFIX, emit_rest_payload_output,
 )
 from td_logging import log_event
@@ -129,6 +133,22 @@ def _dispatch_topology(
     fallback_types = resolve_fallback_types(args)
     primary_types = resolve_types(args)
     child_options = resolve_child_collection_options(args)
+    requested_hybrid = getattr(args, "multicast_hybrid", None)
+    if requested_hybrid is None:
+        multicast_hybrid = _default_multicast_hybrid(
+            args, child_options["policy"], raw_arg,
+        )
+        if not multicast_hybrid:
+            logging.info(
+                "Multicast hybrid disabled for topology diagnostics: unsupported options"
+            )
+    else:
+        multicast_hybrid = bool(requested_hybrid)
+    if multicast_hybrid and (child_options["policy"] != "mode-aware" or raw_arg is True):
+        raise OTBRUsageError(
+            "--multicast-hybrid requires the default/recommended diagnostic policy "
+            "and does not support --raw"
+        )
     progress_enabled = not getattr(args, "no_progress", False)
     logging.info(
         "Topology child policy=%s, MTD fast=%s, MTD detail=%s, child retry=%s",
@@ -195,6 +215,16 @@ def _dispatch_topology(
         checkpoint_path = diagnostic_path.parent / create_checkpoint_filename(
             diagnostic_path.name
         )
+        clear_diagnostics = not getattr(args, "preserve_diagnostics", False)
+        multicast_coverage = None
+        hybrid_meta = None
+        if multicast_hybrid:
+            if clear_diagnostics:
+                client.delete_all_diagnostics()
+            multicast_coverage, hybrid_meta = _run_multicast_hybrid(
+                client, args, selected_devices, command="topology",
+            )
+        prior_child_rloc_owners = _load_prior_child_rloc_owners(diagnostic_path)
 
         def write_checkpoint(results, stage):
             if raw_arg is not True:
@@ -224,7 +254,7 @@ def _dispatch_topology(
             task_timeout=args.task_timeout,
             poll_interval=args.poll_interval,
             poll_timeout=args.poll_timeout,
-            clear_diagnostics=not getattr(args, "preserve_diagnostics", False),
+            clear_diagnostics=clear_diagnostics and not multicast_hybrid,
             fallback_types=fallback_types,
             progressive_fallback=use_progressive_fallback(args),
             child_collection_policy=child_options["policy"],
@@ -233,12 +263,19 @@ def _dispatch_topology(
             child_retry_enabled=child_options["retry_enabled"],
             child_task_timeout=child_options["task_timeout"],
             child_poll_timeout=child_options["poll_timeout"],
+            multicast_coverage=multicast_coverage,
+            prior_child_rloc_owners=prior_child_rloc_owners,
             raw=raw_arg,
             on_progress=progress_fn,
             on_rejected_progress=rejected_progress_fn,
             on_checkpoint=on_checkpoint,
             on_pass_checkpoint=on_pass_checkpoint,
         )
+        if hybrid_meta is not None:
+            diagnostic_outcome["clearedDiagnostics"] = clear_diagnostics
+            diagnostic_outcome["multicastHybrid"] = _hybrid_summary(
+                diagnostic_outcome, hybrid_meta, command="topology",
+            )
         _log_diagnostic_facts(
             diagnostic_outcome, command="topology", stage_prefix="diagnostics.",
         )

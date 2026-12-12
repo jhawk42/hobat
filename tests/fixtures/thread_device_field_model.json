@@ -96,7 +96,7 @@
     {"path":"error","category":"error","jsonTypes":["string","object"],"sources":["rest","cli","mdns","eve"],"aliases":["_error"],"transform":"identity","mergePolicy":"scalar"}
   ],
   "ignoredTransportPaths": ["data", "attributes", "relationships", "meta", "links", "included"],
-  "sourceOwnedExtensionPaths": ["tlvResponseHistory", "isReed"],
+  "sourceOwnedExtensionPaths": ["tlvResponseHistory", "isReed", "collection"],
   "normalizationCases": [
     {"id":"unified-scoped-identity-and-native-fields","input":{"_unifiedRecordId":"scoped-a","extAddress":"AA11","nativeNodeIds":["native-a"],"nativeRelationships":[{"sourceId":"scoped-a","targetId":"scoped-b","networkType":"wifi","strength":"strong","sourceToTarget":{"lqi":0,"rssi":-70}}]},"expected":{"_unifiedRecordId":"scoped-a","extAddress":"aa11","nativeNodeIds":["native-a"],"nativeRelationships":[{"sourceId":"scoped-a","targetId":"scoped-b","networkType":"wifi","strength":"strong","sourceToTarget":{"lqi":0,"rssi":-70}}]},"identityKeys":{"by-identity":["unified:scoped-a","extAddress:aa11"],"by-rloc16":[]}},
     {"id":"mdns-canonical-envelope-aliases","source":"mdns","input":{"record_key":"_meshcop._udp.local.|one","captured_at_epoch":0,"captured_at_iso":"now","service_info":{"server":"one.local."},"server_key":"one"},"expected":{"recordKey":"_meshcop._udp.local.|one","capturedAtEpoch":0,"capturedAtIso":"now","serviceInfo":{"server":"one.local."},"serverKey":"one"}},

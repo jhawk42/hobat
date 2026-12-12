@@ -23,6 +23,15 @@ from otbr_restapi_util import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _unicast_only_fetch_all(monkeypatch):
+    """These tests cover the unicast sweep; multicast hybrid has its own tests."""
+    import otbr_restapi_diagnostics
+    import otbr_restapi_topology
+    monkeypatch.setattr(otbr_restapi_diagnostics, "_default_multicast_hybrid", lambda *_args: False)
+    monkeypatch.setattr(otbr_restapi_topology, "_default_multicast_hybrid", lambda *_args: False)
+
+
 _SINGLE_READ_OPERATIONS = [
     ("diagnostics", "list", "list_diagnostics"),
     ("diagnostics", "get", "get_diagnostic"),
@@ -2431,6 +2440,7 @@ def test_zero_child_expansion_is_complete_without_actions(monkeypatch) -> None:
         "attemptedCount": 0,
         "completedCount": 0,
         "coveredCount": 0,
+        "relocatedCount": 0,
         "recoveredCount": 0,
         "results": [],
         "issues": [],

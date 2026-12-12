@@ -8,6 +8,7 @@ import time
 from collections.abc import Mapping
 
 from td_logging import log_event
+from td_network_identity import all_thread_nodes_group, parse_mesh_local_network
 
 THREAD_RLOC16_ADDRESS_PREFIX = ":0:ff:fe00:"
 
@@ -22,25 +23,14 @@ class PrefixFetchError(ValueError):
 
 def _parse_mesh_local_network(value: object, source: str) -> ipaddress.IPv6Network:
     try:
-        if not isinstance(value, str) or not value or "%" in value:
-            raise ValueError("missing or invalid prefix")
-        network = ipaddress.IPv6Network(value, strict=True)
-        if network.prefixlen != 64:
-            raise ValueError("expected /64")
+        return parse_mesh_local_network(value)
     except ValueError as exc:
         raise PrefixFetchError(f"{source} did not provide a valid mesh-local /64") from exc
-    return network
 
 
 def build_all_thread_nodes_group(mesh_local_prefix: str) -> str:
     network = _parse_mesh_local_network(mesh_local_prefix, "prefix meshlocal")
-    address = ipaddress.IPv6Address(
-        b"\xff\x33\x00\x40" + network.network_address.packed[:8] + b"\x00\x00\x00\x01"
-    )
-    # The fixed header encodes the TMF realm-local scope and the P and T flags.
-    if not address.is_multicast or address.packed[:4] != b"\xff\x33\x00\x40":
-        raise PrefixFetchError("Derived group is not an All Thread Nodes multicast address")
-    return ":".join(f"{int(word, 16):x}" for word in address.exploded.split(":"))
+    return all_thread_nodes_group(network)
 
 
 def resolve_all_thread_nodes_group(thread_network_info: Mapping[str, object]) -> str:

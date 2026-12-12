@@ -37,6 +37,7 @@ from otbr_restapi_util import (
     DIAG_TLV_ROUTER_NEIGHBORS,
     CHILD_DIAGNOSTIC_TIMING_POLICY,
     DestinationType,
+    MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
     OTBRActionError,
     OTBRClientError,
     OTBRConnectionError,
@@ -52,7 +53,7 @@ from otbr_restapi_util import (
 from otbr_restapi_node import dispatch_node
 from otbr_restapi_devices import dispatch_devices
 from otbr_restapi_actions import dispatch_actions
-from otbr_restapi_diagnostics import dispatch_diagnostics
+from otbr_restapi_diagnostics import MULTICAST_OUTPUT_FILES, MulticastCommandResult, dispatch_diagnostics
 from otbr_restapi_mesh_diagnostics import dispatch_mesh_diagnostics
 from otbr_restapi_topology import dispatch_topology
 from util_mac_counters import derive_rest_mac_counter_metrics
@@ -386,6 +387,25 @@ def _add_diagnostics_commands(
         action="store_false",
         help="Disable child RLOC expansion (required for non-extended addressing)",
     )
+    hybrid_options = diagnostics_fetch_all.add_mutually_exclusive_group()
+    hybrid_options.add_argument(
+        "--multicast-hybrid",
+        dest="multicast_hybrid",
+        action="store_true",
+        default=None,
+        help=(
+            "Before unicast, collect ff03::1 (rich, then medium) and ff33 multicast replies; "
+            "skip routers whose ff03 reply has more than 3 TLVs and children whose reply "
+            "satisfies their mode-aware pass (default: on unless --device-ids, --raw, "
+            "a non-extended destination, or a legacy/custom TLV policy is used)"
+        ),
+    )
+    hybrid_options.add_argument(
+        "--no-multicast-hybrid",
+        dest="multicast_hybrid",
+        action="store_false",
+        help="Disable the multicast stage and query every device by unicast",
+    )
     diagnostics_fetch_all.add_argument(
         "--destination-type", default=DestinationType.EXTENDED,
         help=f"Destination addressing mode (default: {DestinationType.EXTENDED})",
@@ -436,6 +456,23 @@ def _add_diagnostics_commands(
         default=False,
         help="Return raw macCounters values without computed totals and ratios",
     )
+
+    multicast = diagnostics_subparsers.add_parser(
+        "multicast", help="Collect observed responders with the three-level multicast TLV ladder",
+    )
+    multicast.add_argument("--group", choices=tuple(MULTICAST_OUTPUT_FILES), required=True)
+    multicast.add_argument("--expect-mesh-local-prefix", metavar="PREFIX",
+                           help="Require this mesh-local /64 before any ff33 action")
+    multicast.add_argument("--types", nargs="+", metavar="TLV",
+                           help="Trial one TLV set without replacing the snapshot")
+    multicast.add_argument("--task-timeout", type=int, default=CLI_DIAGNOSTICS_TASK_TIMEOUT_DEFAULT,
+                           help="Server-side timeout per action (1-60 seconds; default: 15)")
+    multicast.add_argument("--poll-interval", type=float, default=argparse.SUPPRESS,
+                           help="Seconds between polls (default: 2)")
+    multicast.add_argument("--poll-timeout", type=float, default=argparse.SUPPRESS,
+                           help="Submission and polling deadline per action (default: derived)")
+    multicast.add_argument("--max-results", type=int, default=MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+                           help="Maximum diagnostic references retrieved per action (default: 512)")
 
 
 def _add_child_diagnostic_options(parser: argparse.ArgumentParser) -> None:
@@ -845,6 +882,23 @@ def _add_topology_commands(
         default=None,
         help="Replace automatic progressive fallback with one explicit retry preset",
     )
+    hybrid_options = topo_p.add_mutually_exclusive_group()
+    hybrid_options.add_argument(
+        "--multicast-hybrid",
+        dest="multicast_hybrid",
+        action="store_true",
+        default=None,
+        help=(
+            "Collect ff03 and ff33 before unicast (default: on with the "
+            "recommended policy)"
+        ),
+    )
+    hybrid_options.add_argument(
+        "--no-multicast-hybrid",
+        dest="multicast_hybrid",
+        action="store_false",
+        help="Disable the multicast stage and query every device by unicast",
+    )
     topo_p.add_argument(
         "--preserve-diagnostics",
         action="store_true",
@@ -942,6 +996,8 @@ def _auto_output_path(args: argparse.Namespace, data_dir: Path) -> str | None:
         return None
     if resource == "diagnostics":
         command = getattr(args, "diagnostics_command", None)
+        if command == "multicast":
+            return str(data_dir / MULTICAST_OUTPUT_FILES[args.group][0])
     elif resource == "mesh-diagnostics":
         command = getattr(args, "mesh_diag_command", None)
     elif resource == "devices":
@@ -1133,6 +1189,8 @@ def dispatch(client: OTBRRestApiClient, args: argparse.Namespace) -> Any:
             f"Command '{experimental_cmd}' is currently experimental and requires --lab. "
             "Use only in controlled lab/test environments."
         )
+    if getattr(args, "destination_type", None) == DestinationType.IPV6:
+        raise OTBRUsageError("IPv6 destinations are only used by diagnostics multicast")
 
     raw_arg = True if args.raw else _RAW_UNSET
     effective_raw = client._resolve_raw(raw_arg)
@@ -1263,6 +1321,10 @@ def run_cli(
     try:
         client = build_client_fn(args)
         result = dispatch_fn(client, args)
+        if isinstance(result, MulticastCommandResult):
+            emit_output(result.payload, output_path)
+            print(result.summary, file=sys.stderr)
+            return result.exit_code
         emit_output(result, output_path)
         if isinstance(result, dict) and isinstance(result.get("items"), list):
             record_count = len(result["items"])

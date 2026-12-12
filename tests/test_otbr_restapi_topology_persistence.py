@@ -19,6 +19,12 @@ from td_const import (
 from util_data import create_checkpoint_filename, network_scope_path
 
 
+@pytest.fixture(autouse=True)
+def _unicast_only_topology(monkeypatch):
+    """Keep persistence tests focused on topology's unicast diagnostics path."""
+    monkeypatch.setattr(topology_module, "_default_multicast_hybrid", lambda *_args: False)
+
+
 def test_topology_saves_each_enabled_output_before_the_next_collection(tmp_path):
     args = cli_module.build_parser().parse_args(
         [

@@ -327,7 +327,7 @@ def _add_otbr_restapi_commands(subparsers: argparse._SubParsersAction) -> None:
         help="OTBR REST API host (forwarded to otbr_restapi_cli)")
     restapi_p.add_argument("--port", type=int, default=None, metavar="PORT",
         help="OTBR REST API port (forwarded to otbr_restapi_cli)")
-    restapi_p.add_argument("--base-url", default=None, metavar="URL",
+    restapi_p.add_argument("--base-url", "--url", default=None, metavar="URL",
         help="Override host/port with a full base URL (forwarded)")
     restapi_p.add_argument("--timeout", type=int, default=None, metavar="SECS",
         help="HTTP request timeout in seconds (forwarded)")
@@ -1432,6 +1432,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     single_record_json_output = (
         args.command == "thread-watch"
+    ) or (
+        args.command == "otbr-restapi"
+        and args.restapi_command == "diagnostics"
+        and extras[:1] == ["multicast"]
     ) or (
         args.command in ("device-label", "merge-extaddr")
         and any(option.partition("=")[0] in (

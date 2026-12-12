@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import sys
@@ -18,17 +20,38 @@ from otbr_restapi_util import (
     DestinationType,
     FULL_DIAGNOSTIC_TLVS,
     MINIMAL_DIAGNOSTIC_TLVS,
+    MULTICAST_DIAGNOSTIC_TLV_LADDER,
+    MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+    MULTICAST_HYBRID_FF03_LEVELS,
+    MULTICAST_HYBRID_ROUTER_MIN_TLVS,
+    MulticastLevelResult,
+    MulticastScope,
     RECOMMENDED_DIAGNOSTIC_TLVS,
     RLOC_EXPANSION_PROGRESS_PREFIX,
+    OTBRActionError,
     OTBRActionFailedError,
     OTBRActionTimeoutError,
+    OTBRClientError,
     OTBRInvalidResponseError,
     OTBRRestApiClient,
     OTBRUsageError,
+    build_all_thread_nodes_group,
+    build_multicast_coverage,
+    build_prior_child_rloc_owners,
     collection_outcome_path as _diagnostic_outcome_path,
     emit_rest_command_output,
     emit_rest_observed_output,
+    exit_code_for_rest_exception,
+    merge_multicast_ladder_results,
+    normalize_multicast_mesh_local_prefix,
     write_rest_collection_outcome as _write_guard_affected_outcome,
+)
+from td_const import (
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_FILENAME,
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_OUTCOME_FILENAME,
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_FILENAME,
+    OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_OUTCOME_FILENAME,
+    TD_THREAD_MULTICAST_ADDRESSES_MESH_LOCAL_ALL_FTDS_AND_MEDS,
 )
 from td_json_key_normalizer import convert_keys_to_camel_case
 from td_device_fields import normalize_input_record
@@ -192,6 +215,20 @@ def _apply_role_evidence_normalization(
 
 _SOURCE = "otbr-restapi"
 _DIAGNOSTICS_COMMAND = "diagnostics fetch-all"
+_MULTICAST_COMMAND = "diagnostics multicast"
+MULTICAST_OUTPUT_FILES = {
+    "ff03": (OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_FILENAME,
+             OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF03_OUTCOME_FILENAME),
+    "ff33": (OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_FILENAME,
+             OTBR_RESTAPI_DIAGNOSTICS_MULTICAST_FF33_OUTCOME_FILENAME),
+}
+
+
+@dataclass(frozen=True)
+class MulticastCommandResult:
+    payload: dict[str, Any]
+    exit_code: int
+    summary: str
 
 
 def _safe_legacy_field(value: object) -> str:
@@ -704,6 +741,165 @@ def _dispatch_diagnostics_fetch(
     return finish(convert_keys_to_camel_case(result))
 
 
+def _run_multicast_hybrid(
+    client: OTBRRestApiClient,
+    args: argparse.Namespace,
+    devices: Sequence[Any],
+    *,
+    command: str = _DIAGNOSTICS_COMMAND,
+) -> tuple[Any, dict[str, Any]]:
+    """Collect ff03 and ff33 replies before unicast; stop if an action may still be active."""
+    started = time.monotonic()
+    ff03 = TD_THREAD_MULTICAST_ADDRESSES_MESH_LOCAL_ALL_FTDS_AND_MEDS
+    task_timeout = args.task_timeout
+    levels, timing = client.resolve_multicast_options(
+        [*MULTICAST_HYBRID_FF03_LEVELS, *MULTICAST_DIAGNOSTIC_TLV_LADDER],
+        task_timeout=task_timeout, poll_interval=args.poll_interval,
+        poll_timeout=getattr(args, "poll_timeout", None),
+        max_results=MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+    )
+    ff03_levels, ff33_levels = levels[:2], levels[2:]
+    routers = [
+        device["id"] for device in devices
+        if isinstance(device, dict) and isinstance(device.get("id"), str)
+        and str(device.get("role") or "").lower() in ("router", "leader")
+    ]
+    expand = bool(getattr(args, "children_expand_by_rloc", True))
+    results: list[MulticastLevelResult] = []
+    stages: dict[str, Any] = {}
+
+    def step_start(group_kind: str) -> Callable[[str, list[str]], None]:
+        def start(name: str, types: list[str]) -> None:
+            log_event("step_start", source=_SOURCE, command=command,
+                      stage=f"hybrid-{name}", group_kind=group_kind, types=types)
+        return start
+
+    def step_end(group_kind: str) -> Callable[[MulticastLevelResult], None]:
+        def end(result: MulticastLevelResult) -> None:
+            log_event(
+                "step_end", source=_SOURCE, command=command, stage=f"hybrid-{result.level}",
+                group_kind=group_kind, action_id=result.action_id, outcome=result.outcome,
+                reason=result.reason, elapsed_s=result.elapsed_s, valid=len(result.items),
+            )
+        return end
+
+    def run(group: str, group_kind: str, run_levels: list[tuple[str, list[str]]]) -> list[MulticastLevelResult]:
+        ran = client.fetch_multicast_diagnostics_ladder(
+            group, levels=run_levels, task_timeout=timing.task_timeout,
+            poll_interval=timing.poll_interval, poll_timeout=timing.poll_timeout,
+            max_results=MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
+            on_start=step_start(group_kind), on_end=step_end(group_kind),
+        )
+        stopping = next((result for result in ran if result.stops_ladder), None)
+        if stopping is not None:
+            log_event("collector_summary", source=_SOURCE, command=command,
+                      stage="hybrid", outcome="stopped", level=stopping.level,
+                      reason=stopping.outcome, action_id=stopping.action_id)
+            raise OTBRActionError(
+                f"Multicast hybrid {stopping.level} stopped ({stopping.outcome}); a diagnostic "
+                "action may still be active, so unicast collection was not started",
+                stopping.action_id or "", stopping.outcome,
+            )
+        return ran
+
+    results += run(ff03, "all-ftds-and-meds", ff03_levels[:1])
+    a1 = build_multicast_coverage(results)
+    uncovered = [ext for ext in routers if a1.router_record(ext, require_child_table=expand) is None]
+    if uncovered:
+        results += run(ff03, "all-ftds-and-meds", ff03_levels[1:])
+    else:
+        stages["A2"] = "skipped-all-routers-covered"
+
+    ff33_results: list[MulticastLevelResult] = []
+    ff33_group: str | None = None
+    scope_meta: dict[str, Any] = {}
+    try:
+        before = client.read_multicast_scope(require_prefix=True)
+    except OTBRClientError as exc:
+        before = None
+        stages["B"] = "skipped-group-unresolved"
+        scope_meta["scopeReadError"] = str(exc)
+    if before is not None:
+        scope_meta.update(before.metadata())
+        ff33_group = build_all_thread_nodes_group(before.mesh_local_prefix)
+        ff33_results = run(ff33_group, "all-thread-nodes", ff33_levels)
+        if any(result.post_attempted for result in ff33_results):
+            try:
+                after = client.read_multicast_scope(require_prefix=True)
+                scope_meta["scopeAfter"] = after.metadata()
+                scope_failure = before.compare(after)
+            except OTBRClientError as exc:
+                scope_failure = "network-scope-unverified"
+                scope_meta["scopeAfter"] = {"error": str(exc)}
+            if scope_failure is not None:
+                stages["B"] = f"discarded-{scope_failure}"
+        if "B" not in stages:
+            results += ff33_results
+    ladder = merge_multicast_ladder_results([*results, *(ff33_results if "B" in stages else [])])
+    meta = {
+        "groups": {"ff03": ff03, "ff33": ff33_group},
+        "routerRule": f"more than {MULTICAST_HYBRID_ROUTER_MIN_TLVS} ff03 TLVs",
+        "stages": stages, "ladder": ladder["ladder"], "conflicts": ladder["conflicts"],
+        "multicastElapsedS": time.monotonic() - started, **scope_meta,
+    }
+    return build_multicast_coverage(results), meta
+
+
+def _hybrid_summary(
+    outcome: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    command: str = _DIAGNOSTICS_COMMAND,
+) -> dict[str, Any]:
+    covered = Counter(
+        str(record.get("role")) for record in outcome.get("deviceResults", [])
+        if isinstance(record, dict) and record.get("coverageResult") == "multicast-satisfied"
+    )
+    expansion = outcome.get("childrenExpansion")
+    expanded = expansion.get("results") if isinstance(expansion, dict) else None
+    summary = {
+        **meta,
+        "multicastSatisfied": {
+            "routers": covered["router"] + covered["leader"],
+            "children": covered["child"],
+            "expansionTargets": sum(
+                isinstance(record, dict) and record.get("coverageResult") == "multicast-satisfied"
+                for record in expanded or []
+            ),
+        },
+        "unicastAttempted": outcome.get("attemptedCount"),
+    }
+    log_event(
+        "collector_summary", source=_SOURCE, command=command, stage="hybrid",
+        outcome="completed", **{f"satisfied_{key}": value for key, value in summary["multicastSatisfied"].items()},
+        unicast_attempted=summary["unicastAttempted"], elapsed_s=meta["multicastElapsedS"],
+    )
+    return summary
+
+
+def _default_multicast_hybrid(args: argparse.Namespace, policy: str, raw_arg: object) -> bool:
+    """Default-on only where the hybrid is supported and cheaper than unicast."""
+    return (
+        getattr(args, "destination_type", DestinationType.EXTENDED)
+        == DestinationType.EXTENDED
+        and policy == "mode-aware"
+        and raw_arg is not True
+        and not getattr(args, "device_ids", None)
+    )
+
+
+def _load_prior_child_rloc_owners(output_path: str | Path | None) -> dict[int, str] | None:
+    """Read child RLOC16 owners from the previous saved fetch-all, if usable."""
+    if output_path is None:
+        return None
+    try:
+        with open(output_path, encoding="utf-8") as handle:
+            return build_prior_child_rloc_owners(json.load(handle))
+    except (OSError, ValueError) as exc:
+        logging.debug("No prior fetch-all snapshot for relocated children: %s", exc)
+        return None
+
+
 def _dispatch_diagnostics_fetch_all(
     client: OTBRRestApiClient,
     args: argparse.Namespace,
@@ -723,6 +919,23 @@ def _dispatch_diagnostics_fetch_all(
     progressive_fallback = use_progressive_fallback(args)
     no_basic_fallback = getattr(args, "no_basic_fallback", False)
     child_options = resolve_child_collection_options(args)
+    requested_hybrid = getattr(args, "multicast_hybrid", False)
+    if requested_hybrid is None:
+        multicast_hybrid = _default_multicast_hybrid(args, child_options["policy"], raw_arg)
+        if not multicast_hybrid:
+            logging.info("Multicast hybrid disabled for this fetch-all: unsupported options")
+    else:
+        multicast_hybrid = bool(requested_hybrid)
+    if multicast_hybrid:
+        if args.destination_type != DestinationType.EXTENDED:
+            raise OTBRUsageError(
+                f"--multicast-hybrid requires --destination-type {DestinationType.EXTENDED}"
+            )
+        if child_options["policy"] != "mode-aware" or raw_arg is True:
+            raise OTBRUsageError(
+                "--multicast-hybrid requires the default/recommended diagnostic policy "
+                "and does not support --raw"
+            )
     do_enrich = not getattr(args, "no_enrich_mac_counters", False)
     do_update = not getattr(args, "no_update_devices", False)
     logging.info(
@@ -757,6 +970,19 @@ def _dispatch_diagnostics_fetch_all(
         ]
     else:
         selected_devices = devices
+
+    clear_diagnostics = not getattr(args, "preserve_diagnostics", False)
+    multicast_coverage = None
+    hybrid_meta: dict[str, Any] | None = None
+    if multicast_hybrid:
+        # Clear once before multicast so later unicast clears cannot drop its results.
+        if clear_diagnostics:
+            client.delete_all_diagnostics()
+        multicast_coverage, hybrid_meta = _run_multicast_hybrid(client, args, selected_devices)
+
+    prior_child_rloc_owners = (
+        _load_prior_child_rloc_owners(output_path) if expand_by_rloc else None
+    )
 
     checkpoint_path = None
     if output_path:
@@ -812,7 +1038,7 @@ def _dispatch_diagnostics_fetch_all(
         task_timeout=args.task_timeout,
         poll_interval=args.poll_interval,
         poll_timeout=args.poll_timeout,
-        clear_diagnostics=not getattr(args, "preserve_diagnostics", False),
+        clear_diagnostics=clear_diagnostics and not multicast_hybrid,
         fallback_types=fallback_types,
         progressive_fallback=progressive_fallback,
         include_basic_fallback=not no_basic_fallback,
@@ -823,12 +1049,17 @@ def _dispatch_diagnostics_fetch_all(
         child_task_timeout=child_options["task_timeout"],
         child_poll_timeout=child_options["poll_timeout"],
         children_expand_by_rloc=expand_by_rloc,
+        multicast_coverage=multicast_coverage,
+        prior_child_rloc_owners=prior_child_rloc_owners,
         raw=raw_arg,
         on_progress=progress_fn,
         on_rejected_progress=rejected_progress_fn,
         on_checkpoint=_on_checkpoint,
         on_pass_checkpoint=_on_pass_checkpoint,
     )
+    if hybrid_meta is not None:
+        outcome["clearedDiagnostics"] = clear_diagnostics
+        outcome["multicastHybrid"] = _hybrid_summary(outcome, hybrid_meta)
     _log_diagnostic_facts(outcome)
     guard_affected = _has_unresolved_iid_skip(outcome)
     expansion = outcome.get("childrenExpansion")
@@ -891,6 +1122,170 @@ def _dispatch_diagnostics_fetch_all(
         raise
 
 
+def _classify_multicast_run(
+    results: list[MulticastLevelResult], *, trial: bool,
+) -> tuple[str, str | None, int]:
+    if trial:
+        result = results[0]
+        return result.outcome, result.reason, result.exit_code
+    if all(result.outcome == "completed-empty" for result in results):
+        return "completed-empty", None, 0
+    if all(result.outcome == "completed" for result in results):
+        return "completed", None, 0
+    l2 = results[1]
+    stopping = next((result for result in results if result.stops_ladder), None)
+    reason = (
+        f"{stopping.level}: {stopping.outcome}" if stopping else
+        ", ".join(f"{r.level}: {r.outcome}" for r in results if r.outcome != "completed")
+    )
+    if l2.items:
+        return "partial", reason, 0
+    return "incomplete", reason, stopping.exit_code if stopping else l2.exit_code or 5
+
+
+def _dispatch_diagnostics_multicast(
+    client: OTBRRestApiClient, args: argparse.Namespace, raw: bool, output: str | None,
+) -> MulticastCommandResult:
+    trial = args.types is not None
+    ff33 = args.group == "ff33"
+    expected_prefix = None
+    if args.expect_mesh_local_prefix is not None:
+        if not ff33:
+            raise OTBRUsageError("--expect-mesh-local-prefix requires --group ff33")
+        expected_prefix = normalize_multicast_mesh_local_prefix(args.expect_mesh_local_prefix)
+    levels, timing = client.resolve_multicast_options(
+        [("custom", _parse_typed_values(args.types))] if trial else MULTICAST_DIAGNOSTIC_TLV_LADDER,
+        task_timeout=args.task_timeout, poll_interval=args.poll_interval,
+        poll_timeout=args.poll_timeout, max_results=args.max_results,
+    )
+
+    started = time.monotonic()
+    requested_at = datetime.now(timezone.utc).isoformat()
+    group_kind = "all-thread-nodes" if ff33 else "all-ftds-and-meds"
+    group = None if ff33 else TD_THREAD_MULTICAST_ADDRESSES_MESH_LOCAL_ALL_FTDS_AND_MEDS
+    before: MulticastScope | None = None
+    scope_error: str | None = None
+    outcome: str | None = None
+    reason: str | None = None
+    exit_code = 0
+    try:
+        before = client.read_multicast_scope(require_prefix=ff33)
+    except OTBRClientError as exc:
+        scope_error = str(exc)
+        if ff33:
+            outcome, reason, exit_code = "group-unresolved", scope_error, exit_code_for_rest_exception(exc)
+        else:
+            logging.warning("ff03 active dataset metadata unavailable: %s", scope_error)
+    if before is not None and before.mesh_local_prefix is not None and ff33:
+        if expected_prefix is not None and expected_prefix != before.mesh_local_prefix:
+            outcome, reason, exit_code = "prefix-mismatch", "Active mesh-local prefix differs from assertion", 2
+        else:
+            group = build_all_thread_nodes_group(before.mesh_local_prefix)
+
+    def step_start(name: str, types: list[str]) -> None:
+        log_event("step_start", source=_SOURCE, command=_MULTICAST_COMMAND,
+                  stage=f"multicast-{name}", group_kind=group_kind, types=types)
+
+    def step_end(result: MulticastLevelResult) -> None:
+        if result.outcome == "not-run":
+            log_event("step_start", source=_SOURCE, command=_MULTICAST_COMMAND,
+                      stage=f"multicast-{result.level}", group_kind=group_kind, state="skipped")
+        log_event(
+            "step_end", source=_SOURCE, command=_MULTICAST_COMMAND, stage=f"multicast-{result.level}",
+            group_kind=group_kind, action_id=result.action_id, outcome=result.outcome, reason=result.reason,
+            elapsed_s=result.elapsed_s, references=len(result.result_ids), valid=len(result.items),
+            invalid=len(result.invalid), unretrieved=len(result.unretrieved),
+            eui_count=sum("eui" in item for item in result.items),
+        )
+
+    scope_after: dict[str, Any] | None = None
+    if outcome is None and group is not None:
+        results = client.fetch_multicast_diagnostics_ladder(
+            group, levels=levels, task_timeout=timing.task_timeout, poll_interval=timing.poll_interval,
+            poll_timeout=timing.poll_timeout, max_results=args.max_results, on_start=step_start, on_end=step_end,
+        )
+        outcome, reason, exit_code = _classify_multicast_run(results, trial=trial)
+        if ff33 and before is not None and any(result.post_attempted for result in results):
+            try:
+                after = client.read_multicast_scope(require_prefix=True)
+                scope_after = after.metadata()
+                scope_failure = before.compare(after)
+            except OTBRClientError as exc:
+                scope_failure = "network-scope-unverified"
+                scope_after = {"error": str(exc)}
+            if scope_failure is not None:
+                outcome, reason, exit_code = scope_failure, "Post-run active dataset scope check failed", 5
+    else:
+        results = [MulticastLevelResult(name, types, reason=outcome) for name, types in levels]
+        for result in results:
+            step_end(result)
+
+    merged = merge_multicast_ladder_results(results)
+    items = merged.pop("items")
+    _apply_mac_enrichment(items)
+    _apply_time_stats_enrichment(items)
+    meta = {
+        "group": group, "groupKind": group_kind, "mode": "single" if trial else "ladder",
+        "taskTimeout": timing.task_timeout, "requestedAt": requested_at,
+        "completedAt": datetime.now(timezone.utc).isoformat(), "elapsedS": time.monotonic() - started,
+        "coverage": "observed-responders-only", "partial": outcome == "partial",
+        **merged, **(before.metadata() if before is not None else {}),
+    }
+    if expected_prefix is not None:
+        meta["expectedMeshLocalPrefix"] = expected_prefix
+    if scope_after is not None:
+        meta["scopeAfter"] = scope_after
+    if scope_error is not None:
+        meta["scopeReadError"] = scope_error
+    if trial:
+        meta["types"] = levels[0][1]
+
+    snapshot = convert_keys_to_camel_case({"items": items, "meta": {"multicast": meta}})
+    outcome_path = None
+    if trial:
+        disposition = "skipped-non-default-types"
+    elif output is None:
+        disposition = "not-requested"
+    elif outcome in ("completed", "partial"):
+        try:
+            save_json_atomic(snapshot, output)
+            disposition = "saved"
+        except (OSError, ValueError, TypeError) as exc:
+            logging.error("Failed to publish multicast snapshot at %s: %s", output, exc)
+            disposition, exit_code = "write-failed", 1
+    else:
+        disposition = "retained-previous" if Path(output).exists() else "not-created"
+
+    evidence = {
+        "outcome": outcome, "reason": reason, "exitCode": exit_code, "snapshotWrite": disposition,
+        **meta,
+    }
+    payload = {**snapshot, "outcome": evidence}
+    log_event(
+        "collector_summary", source=_SOURCE, command=_MULTICAST_COMMAND, stage="multicast",
+        group_kind=group_kind, outcome=outcome, reason=reason, snapshot_write=disposition,
+        action_ids=[r.action_id for r in results if r.action_id], merged_count=meta["mergedCount"],
+        eui_count=meta["mergedEuiCount"], elapsed_s=meta["elapsedS"], exit_code=exit_code,
+    )
+    if output is not None:
+        snapshot_name, outcome_name = MULTICAST_OUTPUT_FILES[args.group]
+        snapshot_path = Path(output)
+        outcome_path = (
+            snapshot_path.with_name(outcome_name)
+            if snapshot_path.name == snapshot_name else _diagnostic_outcome_path(snapshot_path)
+        )
+        save_json_atomic({**evidence, "items": snapshot["items"]}, outcome_path)
+    elif raw:
+        payload["raw"] = [
+            {"level": result.level, "action": result.action, "diagnostics": result.diagnostic_documents}
+            for result in results
+        ]
+    summary = f"Multicast {args.group}: {outcome}; snapshot {disposition}; exit {exit_code}"
+    if outcome_path is not None:
+        summary += f"; outcome written to {outcome_path}"
+    return MulticastCommandResult(payload, exit_code, summary)
+
+
 def dispatch_diagnostics(
     client: OTBRRestApiClient,
     args: argparse.Namespace,
@@ -898,6 +1293,8 @@ def dispatch_diagnostics(
     fields: dict[str, str] | None,
 ) -> Any:
     output_path = getattr(args, "resolved_output_path", None)
+    if args.diagnostics_command == "multicast":
+        return _dispatch_diagnostics_multicast(client, args, raw_arg is True, output_path)
     single = args.diagnostics_command != "fetch-all"
     started = time.monotonic() if single else 0.0
     operation_returned = False

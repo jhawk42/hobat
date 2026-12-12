@@ -24,7 +24,7 @@ class OTBRRestApiCLIIncompleteHelpTests(unittest.TestCase):
             (["node", "dataset"], "{active}"),
             (["node", "dataset", "active"], "{get,set}"),
             (["devices"], "{list,get,fetch,clear}"),
-            (["diagnostics"], "{list,get,fetch,fetch-all}"),
+            (["diagnostics"], "{list,get,fetch,fetch-all,multicast}"),
             (["mesh-diagnostics"], "{children,child-ipv6,router-neighbors,fetch,fetch-all}"),
         ]
 

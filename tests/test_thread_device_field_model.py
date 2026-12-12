@@ -196,7 +196,17 @@ def _extract_snapshot_records(payload: Any) -> list[dict[str, Any]]:
                 record.update(item["attributes"])
             records.append(record)
         return records
+    if isinstance(payload.get("items"), list):
+        return [item for item in payload["items"] if isinstance(item, dict)]
     return [item for item in payload.values() if isinstance(item, dict)]
+
+
+def test_extract_snapshot_records_uses_items_envelope() -> None:
+    payload = {
+        "items": [{"extAddress": "AA11"}],
+        "outcome": {"attemptedCount": 1},
+    }
+    assert _extract_snapshot_records(payload) == [{"extAddress": "AA11"}]
 
 
 def _iter_leaf_paths(value: Any, prefix: str = ""):

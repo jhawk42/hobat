@@ -993,7 +993,7 @@ These options must be placed after `otbr-restapi` and before its subcommand.
 |---|---|
 | `--host HOST` | OTBR REST API host |
 | `--port PORT` | OTBR REST API port |
-| `--base-url URL` | Full base URL override |
+| `--base-url URL` / `--url URL` | Full base URL override |
 | `--timeout SECS` | HTTP request timeout |
 | `--accept MIME` | Default Accept header |
 | `--raw` | Return raw API envelopes |
@@ -1010,7 +1010,7 @@ These options must be placed after `otbr-restapi` and before its subcommand.
 | `download` | *(none)* | Download OTBR REST API endpoint snapshots to JSON files |
 | `node` | `get`, `state get`, `state set`, `dataset active get`, `dataset active set` | Read/mutate local OTBR node and active dataset |
 | `devices` | `list`, `get`, `fetch`, `clear (--yes or --apply)` | List, read, refresh, or explicitly clear the remote device collection |
-| `diagnostics` | `list`, `get`, `fetch`, `fetch-all` | Read or fetch network diagnostics |
+| `diagnostics` | `list`, `get`, `fetch`, `fetch-all`, `multicast` | Read or fetch network diagnostics |
 | `actions` | `list`, `get`, `enqueue add-thread-device`, `enqueue get-network-diagnostic`, `enqueue reset-network-diag-counter`, `enqueue get-energy-scan`, `enqueue update-device-collection` | Inspect and enqueue OTBR action tasks |
 | `mesh-diagnostics` | `children`, `child-ipv6`, `router-neighbors`, `fetch`, `fetch-all` | Fetch mesh-diagnostic TLV datasets |
 | `topology` | *(none)* | Run full sweep: devices fetch + diagnostics fetch-all + mesh-diagnostics fetch-all |
@@ -1022,6 +1022,23 @@ These options must be placed after `otbr-restapi` and before its subcommand.
 destination mode. `topology` does not enable it. See the
 [REST CLI help](help_td_restapi_cli.md#child-expansion-by-rloc---children-expand-by-rloc)
 for scope, compatibility, and load limits.
+
+`otbr-restapi diagnostics multicast --group ff03|ff33` is opt-in. The
+`ff03` group targets realm-local FTDs and MEDs; `ff33` uses a verified current
+mesh-local `/64` and also reaches sleepy end devices through parent buffering.
+The three live queries take about 45 seconds plus overhead by default:
+L1 requests EUI-64, L2 omits it for wider IPv6 coverage, and L3 requests
+only identity, RLOC16, and mode. Missing responders are not offline. Only
+usable L2 observations within verified scope can replace the per-group
+snapshot; `--types` trials never replace it. See
+[REST multicast usage, ladder, and outcomes](help_td_restapi_cli.md#diagnostics-multicast).
+
+`otbr-restapi diagnostics fetch-all` runs `ff03` and `ff33` multicast first
+by default (`--no-multicast-hybrid` opts out) and skips unicast for routers
+and children whose replies satisfy the same coverage rules as OTBR CLI
+`--multicast-nodes`. The scheduler's REST `fetch-all` step and the diagnostics
+step in `otbr-restapi topology` use it by default. See
+[Multicast hybrid](help_td_restapi_cli.md#multicast-hybrid---multicast-hybrid).
 
 `otbr-restapi node dataset active get` saves JSON to `td-otbr-restapi-dataset-active.json`
 in the data directory by default, along with its network identity sidecar. Use
@@ -1314,16 +1331,18 @@ options:
 ### `otbr-restapi diagnostics`
 
 ```
-usage: python3 -m td_cli diagnostics [-h] {list,get,fetch,fetch-all} ...
+usage: python3 -m td_cli otbr-restapi diagnostics [-h] {list,get,fetch,fetch-all,multicast} ...
 
 positional arguments:
-  {list,get,fetch,fetch-all}
+  {list,get,fetch,fetch-all,multicast}
     list                List diagnostics
     get                 Get a diagnostic by diagnostics ID
     fetch               Enqueue getNetworkDiagnosticTask for a device, wait
                         for completion, and return the diagnostic result
     fetch-all           Fetch diagnostics for all known devices (or a given
                         list), one device at a time
+    multicast           Collect observed responders with the three-level
+                        multicast TLV ladder
 
 options:
   -h, --help            show this help message and exit

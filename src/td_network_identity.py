@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import logging
 import os
@@ -22,6 +23,22 @@ IDENTITY_PROVENANCE_UNKNOWN = "unknown"
 
 _HEX_EXT_PAN_ID = re.compile(r"[0-9a-fA-F]{16}\Z")
 _DECIMAL_EXT_PAN_ID = re.compile(r"[0-9]+\Z")
+
+
+def parse_mesh_local_network(value: object) -> ipaddress.IPv6Network:
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("Expected a zone-free mesh-local /64 prefix")
+    network = ipaddress.IPv6Network(value, strict=True)
+    if network.prefixlen != 64:
+        raise ValueError("Expected a mesh-local /64 prefix")
+    return network
+
+
+def all_thread_nodes_group(network: ipaddress.IPv6Network) -> str:
+    address = ipaddress.IPv6Address(
+        b"\xff\x33\x00\x40" + network.network_address.packed[:8] + b"\x00\x00\x00\x01"
+    )
+    return ":".join(f"{int(word, 16):x}" for word in address.exploded.split(":"))
 
 
 def canonical_ext_pan_id(value: object) -> str:
