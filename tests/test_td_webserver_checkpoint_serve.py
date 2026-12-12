@@ -177,8 +177,8 @@ class TestCheckpointFileServing(unittest.IsolatedAsyncioTestCase):
                 "--preserve-diagnostics",
             ],
         )
-        self.assertGreaterEqual(diagnostics.action_cost_s, 1200)
-        self.assertGreaterEqual(mesh.action_cost_s, 1200)
+        self.assertEqual(diagnostics.action_cost_s, 120)
+        self.assertEqual(mesh.action_cost_s, 180)
 
     async def test_ha_matter_ws_actions_share_source_and_expensive_work_is_async(self) -> None:
         expected_actions = {

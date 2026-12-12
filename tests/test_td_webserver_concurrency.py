@@ -309,12 +309,9 @@ class TestSameSourceSerializationLongCost(ConcurrencyTestBase):
     """Two long-cost jobs for different files of the same source must not overlap."""
 
     async def test_long_cost_same_source_runs_sequentially(self) -> None:
-        # networkdiag-fetch-all (cost=480) and networkdiag-multicast-network
-        # (cost=16) are both otbr-cli but multicast is short-cost.
-        # Use two long-cost files: networkdiag-fetch-all and mdns files.
-        # Actually let's use a short-cost threshold patch so we can use real files.
-        file_a = "td-otbr-cli-networkdiag-fetch-all.json"             # cost=480, long
-        file_b = "td-otbr-cli-networkdiag-multicast-network.json"  # cost=16, short
+        # Lower the threshold to exercise two real otbr-cli files as long-cost jobs.
+        file_a = "td-otbr-cli-networkdiag-fetch-all.json"
+        file_b = "td-otbr-cli-networkdiag-multicast-network.json"
 
         # Temporarily lower the threshold so file_b also goes through the job path.
         original_threshold = td_webserver._LONG_COST_THRESHOLD_S

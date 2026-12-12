@@ -233,6 +233,15 @@ Only presentation changed; the health projection and reviewed sample, replay,
 and target contracts above remain unchanged. Archive membership does not
 broaden producer support or change lineage, backup/rollback, or rerun guarantees.
 
+The dataset estimate changes archive the displaced manifest from `891352a`
+(`6cfbe12906635a5c341617609d2b8d84d14ea29412171cfa9ae8739fec66763a`).
+Only `estimateActionCostSecs` values changed; the health projection and reviewed
+sample, replay, and target contracts remain unchanged.
+
+A subsequent estimate update archives the intermediate worktree manifest
+(`7e58cfac5bd4dbb23041e9ea93258643014c579e3d9bd5da0ff1993fbb62547a`).
+Its captured provenance is not a commit; its health contracts are unchanged.
+
 After migration, refresh a native assessment from cached snapshots before
 normal dashboard use when the report identifies a policy transition or
 context-dependent current coverage:

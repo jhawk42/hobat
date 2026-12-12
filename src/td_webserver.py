@@ -4,6 +4,7 @@ import datetime
 import email.utils
 import errno
 import json
+import math
 import mimetypes
 import os
 import argparse
@@ -160,6 +161,9 @@ TD_DATA_FILE_CACHE_MAX_AGE_DEFAULT_OPS = 86400  # 1 day in seconds
 
 TD_DATA_FILE_CACHE_MAX_AGE_DEFAULT = 86400  # 1 day in seconds
 TD_FILE_CACHE_MAX_AGE_ENV_NAME = "TD_FILE_CACHE_MAX_AGE"
+TD_ACTION_COST_FACTOR_ENV_NAME = "TD_ACTION_COST_FACTOR"
+TD_ACTION_COST_FACTOR_DEFAULT = 1.5
+TD_ACTION_COST_FACTOR = TD_ACTION_COST_FACTOR_DEFAULT
 TD_DEVICE_ACTIONS_ENABLED_ENV_NAME = "TD_DEVICE_ACTIONS_ENABLED"
 TD_DEVICE_RESET_ENABLED_ENV_NAME = "TD_DEVICE_RESET_ENABLED"
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -201,25 +205,21 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         ),
 
         # mdns
-        # Fetches mDNS using zeroconf. Browse window is ~60 sec per service type.
+        # Fetches mDNS using zeroconf.
         MDNS_SCOPES_THREAD_FILENAME: FileAction(
-            # ~60 sec browse
-            max_age_s=default_max_age_s, action=["mdns", "thread"], action_cost_s=60, force_async=True,
+            max_age_s=default_max_age_s, action=["mdns", "thread"], action_cost_s=20, force_async=True,
             supports_checkpoint=True,
         ),
         MDNS_SCOPES_BR_FILENAME: FileAction(
-            # ~60 sec browse
-            max_age_s=default_max_age_s, action=["mdns", "br"], action_cost_s=60, force_async=True,
+            max_age_s=default_max_age_s, action=["mdns", "br"], action_cost_s=10, force_async=True,
             supports_checkpoint=True,
         ),
         MDNS_SCOPES_HAP_FILENAME: FileAction(
-            # ~60 sec browse
-            max_age_s=default_max_age_s, action=["mdns", "hap"], action_cost_s=60, force_async=True,
+            max_age_s=default_max_age_s, action=["mdns", "hap"], action_cost_s=10, force_async=True,
             supports_checkpoint=True,
         ),
         MDNS_SCOPES_MATTER_FILENAME: FileAction(
-            # ~60 sec browse
-            max_age_s=default_max_age_s, action=["mdns", "matter"], action_cost_s=60, force_async=True,
+            max_age_s=default_max_age_s, action=["mdns", "matter"], action_cost_s=20, force_async=True,
             supports_checkpoint=True,
         ),
 
@@ -246,14 +246,14 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         OTBR_CLI_MESHDIAG_ROUTER_CHILDIP6_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "meshdiag", "childip6"],
-            action_cost_s=90,
+            action_cost_s=60,
             force_async=True,
             supports_checkpoint=True,
         ),
         OTBR_CLI_MESHDIAG_ROUTER_CHILDTABLES_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "meshdiag", "childtable"],
-            action_cost_s=90,  # ~1–2 s per router
+            action_cost_s=60,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -268,15 +268,14 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "networkdiag", "fetch-all"],
-            action_cost_s=600,  # ~10 min for ~60 routers with timeout retries
+            action_cost_s=90,
             force_async=True,
             supports_checkpoint=True,
         ),
-        # networkdiag multicast-network — TLV request per router with retries; up to ~16 seconds on large networks.
         OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "networkdiag", "multicast-network"],
-            action_cost_s=16,  # ~16 seconds with timeout retries
+            action_cost_s=30,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -284,7 +283,7 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "networkdiag", "multicast-neighbors"],
-            action_cost_s=16,  # ~16 seconds with timeout retries
+            action_cost_s=30,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -310,7 +309,7 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         OTBR_RESTAPI_DEVICES_FETCH_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-restapi", "devices", "fetch"],
-            action_cost_s=40,
+            action_cost_s=45,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -328,7 +327,7 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
                 "otbr-restapi", "mesh-diagnostics", "fetch-all",
                 "--routers-only", "--items-only", "--preserve-diagnostics",
             ],
-            action_cost_s=1200,
+            action_cost_s=180,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -338,7 +337,7 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
                 "otbr-restapi", "diagnostics", "fetch-all",
                 "--items-only", "--no-basic-fallback",
             ],
-            action_cost_s=1200,
+            action_cost_s=120,
             force_async=True,
             supports_checkpoint=True,
         ),
@@ -347,69 +346,69 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         HA_MATTER_WS_SERVER_INFO_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "server-info"],
-            action_cost_s=10,
+            action_cost_s=2,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_DEVICES_FETCH_ALL_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "devices", "fetch-all"],
-            action_cost_s=60,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_DIAGNOSTICS_FETCH_ALL_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "diagnostics", "fetch-all"],
-            action_cost_s=60,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_MESH_DIAGNOSTICS_FETCH_ALL_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "mesh-diagnostics", "fetch-all"],
-            action_cost_s=60,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_TOPOLOGY_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "topology"],
-            action_cost_s=60,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_DASHBOARD_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "dashboard"],
-            action_cost_s=60,
+            action_cost_s=5,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_COLLECTION_OUTCOME_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "all"],
-            action_cost_s=90,
+            action_cost_s=5,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_THREAD_BORDER_ROUTERS_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "thread", "border-routers"],
-            action_cost_s=10,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         HA_MATTER_WS_NETWORK_TOPOLOGY_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["ha-matter-ws", "network-topology"],
-            action_cost_s=10,
+            action_cost_s=2,
             force_async=True,
             supports_checkpoint=True,
         ),
         THREAD_WATCH_DEVICES_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["thread-watch", "--no-stdout-json", "devices", "fetch-all"],
-            action_cost_s=60,
+            action_cost_s=2,
             force_async=True,
         ),
         THREAD_WATCH_SCOPE_FILENAME: FileAction(
@@ -433,7 +432,7 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
 
         # Pre-merged output — produced by merge_dataset; treated as static here.
         MERGED_TOPOLOGY_ALL_FILENAME: FileAction(
-            max_age_s=default_max_age_s, action=["merge-dataset"], action_cost_s=2,
+            max_age_s=default_max_age_s, action=["merge-dataset"], action_cost_s=5,
             supports_checkpoint=True,
         ),
     }
@@ -1331,7 +1330,7 @@ async def _dispatch_long_cost(
             jid: str = job_id,
             args: list[str] = action_args,
             ddir: Path = data_dir,
-            tmo: float = file_action.action_cost_s * 1.5,
+            tmo: float = file_action.action_cost_s * TD_ACTION_COST_FACTOR,
         ) -> None:
             try:
                 # Acquire per-source lock so that only one long-cost subprocess
@@ -1493,7 +1492,7 @@ async def _dispatch_short_cost(
                     return await run_td_cli(
                         action_args,
                         data_dir,
-                        timeout_s=file_action.action_cost_s * 1.5,
+                        timeout_s=file_action.action_cost_s * TD_ACTION_COST_FACTOR,
                     )
 
                 task = asyncio.create_task(run_if_admitted())
@@ -3314,6 +3313,31 @@ def _resolve_file_cache_max_age(
     return TD_DATA_FILE_CACHE_MAX_AGE_DEFAULT, "default"
 
 
+def _resolve_action_cost_factor(parser: argparse.ArgumentParser) -> float:
+    raw_value = os.environ.get(TD_ACTION_COST_FACTOR_ENV_NAME)
+    if raw_value is None:
+        return TD_ACTION_COST_FACTOR_DEFAULT
+    try:
+        factor = float(raw_value)
+    except ValueError:
+        parser.error(
+            f"Invalid {TD_ACTION_COST_FACTOR_ENV_NAME} value: {raw_value!r}; "
+            f"expected a finite number >= {TD_ACTION_COST_FACTOR_DEFAULT}."
+        )
+    max_cost = max(action.action_cost_s for action in FILE_ACTION_MAP.values())
+    if (
+        not math.isfinite(factor)
+        or factor < TD_ACTION_COST_FACTOR_DEFAULT
+        or not math.isfinite(factor * max_cost)
+    ):
+        parser.error(
+            f"Invalid {TD_ACTION_COST_FACTOR_ENV_NAME} value: {raw_value!r}; "
+            f"expected a finite number >= {TD_ACTION_COST_FACTOR_DEFAULT} "
+            "that yields finite action timeouts."
+        )
+    return factor
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Start the Thread Network Topology Dashboard web server.",
@@ -3375,6 +3399,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global TD_ACTION_COST_FACTOR
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(args, parser)
@@ -3382,6 +3407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     device_actions_enabled, device_reset_enabled = _resolve_device_action_enablement(
         args, parser
     )
+    TD_ACTION_COST_FACTOR = _resolve_action_cost_factor(parser)
     _set_default_file_cache_max_age(cache_max_age_s)
 
     static_root = Path(__file__).resolve().parent
@@ -3402,6 +3428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cache_max_age_s,
         cache_max_age_source,
     )
+    logging.info("Data action timeout factor: %s", TD_ACTION_COST_FACTOR)
 
     app = aiohttp.web.Application()
     app[TD_DATA_DIR_APP_KEY] = td_data_dir

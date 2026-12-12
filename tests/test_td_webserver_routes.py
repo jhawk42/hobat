@@ -71,6 +71,26 @@ class WebServerStartupTests(unittest.TestCase):
         run_app.assert_called_once()
         self.assertEqual(run_app.call_args.kwargs["port"], 9165)
 
+    def test_action_cost_factor_environment_applies_at_startup(self) -> None:
+        with (
+            patch.dict(os.environ, {"TD_ACTION_COST_FACTOR": "2.5"}),
+            patch.object(td_webserver, "TD_ACTION_COST_FACTOR", 1.5),
+            patch.object(td_webserver, "configure_logging"),
+            patch.object(td_webserver.aiohttp.web, "run_app"),
+        ):
+            self.assertEqual(td_webserver.main(self.argv), 0)
+            self.assertEqual(td_webserver.TD_ACTION_COST_FACTOR, 2.5)
+
+    def test_invalid_action_cost_factor_prevents_startup(self) -> None:
+        with (
+            patch.dict(os.environ, {"TD_ACTION_COST_FACTOR": "1.0"}),
+            patch.object(td_webserver, "configure_logging"),
+            patch.object(td_webserver.aiohttp.web, "run_app") as run_app,
+            self.assertRaises(SystemExit),
+        ):
+            td_webserver.main(self.argv)
+        run_app.assert_not_called()
+
     def test_cli_occupied_port_exits_without_traceback(self) -> None:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

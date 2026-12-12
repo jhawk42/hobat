@@ -145,6 +145,19 @@ class TestResolveAndValidate(unittest.TestCase):
         self.assertEqual(file_action.action_cost_s, 30)
         self.assertTrue(file_action.force_async)
 
+    def test_unified_actions_share_async_budget(self) -> None:
+        for filename, cost in (
+            ("td-mdns-unified.json", 40),
+            ("td-otbr-cli-unified.json", 40),
+            ("td-otbr-restapi-unified.json", 40),
+            ("td-ha-matter-ws-unified.json", 40),
+            ("td-merged-unified.json", 40),
+        ):
+            with self.subTest(filename=filename):
+                action, _ = _resolve_and_validate(filename, self.data_dir)
+                self.assertEqual(action.action_cost_s, cost)
+                self.assertTrue(action.force_async)
+
 
 # ---------------------------------------------------------------------------
 # R4b — _should_regenerate
@@ -284,6 +297,23 @@ class TestFileCacheMaxAgeResolution(unittest.TestCase):
                 td_webserver._resolve_file_cache_max_age(args, parser)
 
 
+class TestActionCostFactorResolution(unittest.TestCase):
+    def test_default_and_configured_factor(self) -> None:
+        parser = td_webserver.build_parser()
+        for env, expected in (({}, 1.5), ({"TD_ACTION_COST_FACTOR": "2.5"}, 2.5)):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(td_webserver._resolve_action_cost_factor(parser), expected)
+
+    def test_invalid_factors_fail_startup(self) -> None:
+        parser = td_webserver.build_parser()
+        for value in ("", "bad", "1.49", "0", "-2", "nan", "inf", "1e308"):
+            with self.subTest(value=value), patch.dict(
+                os.environ, {"TD_ACTION_COST_FACTOR": value}, clear=True,
+            ):
+                with self.assertRaises(SystemExit):
+                    td_webserver._resolve_action_cost_factor(parser)
+
+
 # ---------------------------------------------------------------------------
 # R4c — _build_file_response
 # ---------------------------------------------------------------------------
@@ -360,6 +390,18 @@ class TestDispatchLongCost(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         _reset_module_state()
         self._tmpdir.cleanup()
+
+    async def test_configured_factor_sets_async_timeout(self) -> None:
+        filename = "td-otbr-cli-networkdiag-fetch-all.json"
+        fa = _make_file_action(action_cost_s=30)
+        with (
+            patch.object(td_webserver, "TD_ACTION_COST_FACTOR", 2.5),
+            patch.object(td_webserver, "run_td_cli", new_callable=AsyncMock) as run_cli,
+        ):
+            run_cli.return_value = 0
+            await _dispatch_long_cost(filename, fa.action, self.data_dir, fa)
+            await asyncio.gather(*list(td_webserver._background_tasks))
+        self.assertEqual(run_cli.call_args.kwargs["timeout_s"], 75.0)
 
     async def test_new_job_returns_202_with_job_id(self) -> None:
         filename = "td-otbr-cli-networkdiag-fetch-all.json"
@@ -507,6 +549,17 @@ class TestDispatchShortCost(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         _reset_module_state()
         self._tmpdir.cleanup()
+
+    async def test_configured_factor_sets_sync_timeout(self) -> None:
+        filename = "td-otbr-cli-router-table.json"
+        fa = _make_file_action(action_cost_s=2)
+        with (
+            patch.object(td_webserver, "TD_ACTION_COST_FACTOR", 2.5),
+            patch.object(td_webserver, "run_td_cli", new_callable=AsyncMock) as run_cli,
+        ):
+            run_cli.return_value = 0
+            await _dispatch_short_cost(filename, fa.action, self.data_dir, fa, no_cache=False)
+        self.assertEqual(run_cli.call_args.kwargs["timeout_s"], 5.0)
 
     async def test_new_subprocess_success_writes_file(self) -> None:
         filename = "td-otbr-cli-router-table.json"

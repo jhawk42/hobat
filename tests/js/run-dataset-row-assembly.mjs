@@ -1295,8 +1295,8 @@ assert.deepEqual(
     ].includes(entry.value))
     .map((entry) => [entry.files[0], entry.defaultView, entry.estimateActionCostSecs]),
   [
-    ["td-ha-matter-ws-thread-border-routers.json", "table", 10],
-    ["td-ha-matter-ws-network-topology.json", "topology", 10],
+    ["td-ha-matter-ws-thread-border-routers.json", "table", 2],
+    ["td-ha-matter-ws-network-topology.json", "topology", 2],
   ],
 );
 assert.ok(

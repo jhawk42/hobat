@@ -95,6 +95,12 @@ EXPECTED = (
     ("f3647a234d3e5e56b81fc868251342c93ffff88e",
      "ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416",
      "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"),
+    ("891352a3c07969804934efe155dc18c60b919da7",
+     "6cfbe12906635a5c341617609d2b8d84d14ea29412171cfa9ae8739fec66763a",
+     "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"),
+    (None,
+     "7e58cfac5bd4dbb23041e9ea93258643014c579e3d9bd5da0ff1993fbb62547a",
+     "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"),
 )
 RETIRED_CURRENT_REVISION_INDEX = 17
 DATASET_ID = "otbr_cli_networkdiag_fetch_all"
@@ -136,7 +142,7 @@ def _resolve(resolver, dataset_id=DATASET_ID, **kwargs):
 
 
 def test_exact_snapshots_and_original_policy_metadata(resolver):
-    assert len(resolver.revisions) == 21
+    assert len(resolver.revisions) == 23
     assert len(resolver.declared_dataset_ids) == 23
     for revision, (commit, snapshot, projection) in zip(resolver.revisions, EXPECTED, strict=True):
         assert revision.commit == commit
@@ -168,6 +174,7 @@ def test_exact_snapshots_and_original_policy_metadata(resolver):
     assert resolver.revisions[16].capture_kind is None
     assert resolver.revisions[17].capture_kind == "worktree"
     assert resolver.revisions[18].capture_kind == "worktree"
+    assert resolver.revisions[22].capture_kind == "worktree"
     assert resolver.revisions[3].manifest_digest != resolver.revisions[4].manifest_digest
     assert resolver.revisions[3].health_contract_digest == resolver.revisions[4].health_contract_digest
     assert resolver.current.is_current
@@ -205,6 +212,8 @@ def test_unified_exact_current_support_and_independent_vectors(resolver, dataset
         "manifest-sha256:a9d2f9fa3acd706da5db7d58b9bcc7cfb6ea3753922e3b40ed8f27bac0348f2d",
         "manifest-sha256:1e753b7af609e9351336edb16cb18ddbc2739947369cfc1aef3e20ffd5c55bd0",
         "manifest-sha256:ea1c4cb5114c3d2d83fd046f07b194f1738a03fef2cbf03b374f327a5b42a416",
+        "manifest-sha256:6cfbe12906635a5c341617609d2b8d84d14ea29412171cfa9ae8739fec66763a",
+        "manifest-sha256:7e58cfac5bd4dbb23041e9ea93258643014c579e3d9bd5da0ff1993fbb62547a",
     )))
     previous = resolver.resolve_source(
         dataset_id, dataset.datasource_id, dataset.health_profile.profile_id,
@@ -299,13 +308,13 @@ def test_source_label_change_preserves_displaced_manifest_and_exact_contracts(re
 
 
 def test_thread_watch_default_view_preserves_displaced_health_contracts(resolver):
-    prior = resolver.revisions[-2]
+    prior = resolver.revisions[19]
     presentation = json.loads(canonical_json(prior.manifest))
     entry = next(item for item in presentation["datasets"] if item["value"] == "thread_watch_devices")
     assert entry["defaultView"] == "table"
     entry["defaultView"] = "topology"
-    assert presentation == json.loads(canonical_json(resolver.revisions[-1].manifest))
-    assert prior.health_contract_digest == resolver.revisions[-1].health_contract_digest
+    assert presentation == json.loads(canonical_json(resolver.revisions[20].manifest))
+    assert prior.health_contract_digest == resolver.revisions[20].health_contract_digest
     for dataset_id, dataset in prior.datasets.items():
         sample = "comparison-v1-unified"
         source = resolver.resolve_source(
@@ -323,12 +332,12 @@ def test_thread_watch_default_view_preserves_displaced_health_contracts(resolver
 
 
 def test_thread_watch_physics_default_preserves_displaced_health_contracts(resolver):
-    prior = resolver.revisions[-1]
+    prior = resolver.revisions[20]
     presentation = json.loads(canonical_json(prior.manifest))
     entry = next(item for item in presentation["datasets"] if item["value"] == "thread_watch_devices")
     assert entry["defaultPhysicsProfile"] == "mesh-compact"
     entry["defaultPhysicsProfile"] = "mesh-balanced"
-    assert presentation == json.loads(canonical_json(resolver.current.manifest))
+    assert presentation == json.loads(canonical_json(resolver.revisions[21].manifest))
     assert prior.health_contract_digest == resolver.current.health_contract_digest
     for dataset_id, dataset in prior.datasets.items():
         sample = "comparison-v1-unified"
@@ -342,6 +351,33 @@ def test_thread_watch_physics_default_preserves_displaced_health_contracts(resol
         assert source.source_contract_digest == retained_replay_digest(current, sample)
         assert target_contract_digest(dataset, sample, **POLICY_ARGS) == target_contract_digest(
             current, sample, **POLICY_ARGS,
+        )
+        assert resolver.resolve_target(source, sample).reason is None
+
+
+@pytest.mark.parametrize("revision_index", [-2, -1])
+def test_estimate_changes_preserve_displaced_health_contracts(resolver, revision_index):
+    prior = resolver.revisions[revision_index]
+    previous = json.loads(canonical_json(prior.manifest))
+    current = json.loads(canonical_json(resolver.current.manifest))
+    for old, new in zip(previous["datasets"], current["datasets"], strict=True):
+        assert old["value"] == new["value"]
+        old["estimateActionCostSecs"] = new["estimateActionCostSecs"]
+    assert previous == current
+    assert prior.health_contract_digest == resolver.current.health_contract_digest
+    for dataset_id, dataset in prior.datasets.items():
+        sample = "comparison-v1-unified" if dataset_id.endswith("_unified") else (
+            "comparison-v1-route64" if dataset_id == CURRENT_DATASET_ID else "comparison-v1"
+        )
+        source = resolver.resolve_source(
+            dataset_id, dataset.datasource_id, dataset.health_profile.profile_id, sample,
+            revision_id=prior.revision_id,
+        )
+        current_target = resolver.current_target(dataset_id)
+        assert source.status == "historical-contract"
+        assert source.source_contract_digest == retained_replay_digest(current_target, sample)
+        assert target_contract_digest(dataset, sample, **POLICY_ARGS) == target_contract_digest(
+            current_target, sample, **POLICY_ARGS,
         )
         assert resolver.resolve_target(source, sample).reason is None
 

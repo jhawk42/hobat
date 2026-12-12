@@ -409,7 +409,7 @@
       "topologyMode": "meshdiag-networkdiag",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 15,
+      "estimateActionCostSecs": 30,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -437,7 +437,7 @@
       "topologyMode": "meshdiag-networkdiag",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 30,
+      "estimateActionCostSecs": 60,
       "healthEligible": false
     },
     {
@@ -459,7 +459,7 @@
       "topologyMode": "meshdiag-networkdiag",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 270,
+      "estimateActionCostSecs": 240,
       "healthEligible": false
     },
     {
@@ -505,7 +505,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 90,
+      "estimateActionCostSecs": 60,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -535,7 +535,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 600,
+      "estimateActionCostSecs": 90,
       "mergeInputs": [
         {
           "file": "td-otbr-cli-networkdiag-fetch-all.json",
@@ -567,7 +567,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 900,
+      "estimateActionCostSecs": 270,
       "selectable": false
     },
     {
@@ -592,7 +592,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 900
+      "estimateActionCostSecs": 300
     },
     {
       "source": "otbr-cli",
@@ -610,7 +610,7 @@
       "topologyMode": "router-table",
       "defaultView": "table",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 2,
       "mergeInputs": [
         {
           "file": "td-otbr-cli-router-table.json",
@@ -636,7 +636,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 2,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -663,7 +663,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 2,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -691,7 +691,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 2,
+      "estimateActionCostSecs": 5,
       "healthEligible": false
     },
     {
@@ -709,7 +709,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 30,
+      "estimateActionCostSecs": 45,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -739,7 +739,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 1260
+      "estimateActionCostSecs": 180
     },
     {
       "source": "otbr-restapi",
@@ -756,7 +756,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 1200,
+      "estimateActionCostSecs": 120,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -783,7 +783,7 @@
       "topologyMode": "otbr_restapi",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 600,
+      "estimateActionCostSecs": 180,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -815,7 +815,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 2450,
+      "estimateActionCostSecs": 360,
       "selectable": false
     },
     {
@@ -839,7 +839,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 2450
+      "estimateActionCostSecs": 390
     },
     {
       "source": "otbr-restapi",
@@ -856,7 +856,7 @@
       "topologyMode": "raw-array",
       "defaultView": "table",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
@@ -1038,7 +1038,7 @@
       "topologyMode": "ha-matter-ws",
       "defaultView": "table",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
@@ -1056,7 +1056,7 @@
       "topologyMode": "ha-matter-ws-native-thread",
       "defaultView": "table",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 10,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
@@ -1074,7 +1074,7 @@
       "topologyMode": "ha-matter-ws",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 5,
       "healthEligible": false
     },
     {
@@ -1092,7 +1092,7 @@
       "topologyMode": "ha-matter-ws",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
@@ -1110,7 +1110,7 @@
       "topologyMode": "ha-matter-ws",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 2,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1137,7 +1137,7 @@
       "topologyMode": "ha-matter-ws-network-topology",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 10,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
@@ -1171,7 +1171,7 @@
       "topologyMode": "ha-matter-ws",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 20,
       "selectable": false
     },
     {
@@ -1208,7 +1208,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "all_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 2,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1569,7 +1569,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 720,
+      "estimateActionCostSecs": 180,
       "healthEligible": false,
       "selectable": false
     },
@@ -1598,7 +1598,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 900
+      "estimateActionCostSecs": 660
     },
     {
       "source": "multi-source",
@@ -1616,7 +1616,7 @@
       "physicsProfile": "mesh-compact",
       "defaultView": "topology",
       "defaultLinkFilter": "default_links",
-      "estimateActionCostSecs": 1,
+      "estimateActionCostSecs": 5,
       "healthEligible": false
     },
     {
@@ -1684,7 +1684,7 @@
       "topologyMode": "raw-array",
       "defaultLinkFilter": "default_links",
       "defaultView": "table",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 10,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1711,7 +1711,7 @@
       "topologyMode": "raw-array",
       "defaultLinkFilter": "default_links",
       "defaultView": "table",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 10,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1738,7 +1738,7 @@
       "topologyMode": "raw-array",
       "defaultLinkFilter": "default_links",
       "defaultView": "table",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 20,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1763,7 +1763,7 @@
       "topologyMode": "raw-array",
       "defaultLinkFilter": "default_links",
       "defaultView": "table",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 20,
       "healthEligible": false,
       "mergeInputs": [
         {
@@ -1787,7 +1787,7 @@
       "defaultPhysicsProfile": "mesh-balanced",
       "defaultLinkFilter": "all_links",
       "defaultView": "topology",
-      "estimateActionCostSecs": 60,
+      "estimateActionCostSecs": 2,
       "healthEligible": false
     },
     {
