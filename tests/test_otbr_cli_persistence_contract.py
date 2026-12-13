@@ -38,6 +38,10 @@ from td_const import (
 )
 
 
+def _checkpoint_timeline(path):
+    return {row["extAddress"] for row in json.loads(path.read_text())} if path.exists() else set()
+
+
 def _nodes_reply(rloc, last_byte, with_ipv6, with_eui=False, *, responder=None):
     ext = f"00112233445566{last_byte:02x}"
     payload = f"0008{ext}0102{rloc:04x}020100"
@@ -124,6 +128,11 @@ def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tm
     commands = []
     execution_order = []
     parent = "0x1000"
+    output = tmp_path / OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME
+    checkpoint = output.with_name(output.stem + ".partial.json")
+    timeline = []
+    mtimes = []
+    detailed = "0 1 2 23 8 4 6 24 25 26 27 28 5 16 9 34"
 
     def routers(_, topology_map, extaddr_to_rloc, *args, **kwargs):
         topology_map[parent] = {
@@ -136,10 +145,14 @@ def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tm
     def exec_command(command):
         commands.append(command)
         execution_order.append(command)
+        timeline.append(_checkpoint_timeline(checkpoint))
+        mtimes.append(checkpoint.stat().st_mtime_ns if checkpoint.exists() else None)
         _, _, target, tlvs = command.split(maxsplit=3)
         if target == "ff03::1":
+            if tlvs == detailed:
+                return _nodes_reply(0x1401, 0x7a, True)
             if mode == "fallback" and tlvs == "0 1 2 8":
-                return _nodes_reply(0x1000, 0x70, True)
+                return _nodes_reply(0x1000, 0x70, True) + _nodes_reply(0x1400, 0x79, True)
             return "Done"
         if target == group:
             if mode == "fallback":
@@ -186,7 +199,6 @@ def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tm
             {}, info, td_data_dir=tmp_path, multicast_nodes=True,
             child_fetch_detail_mode_default=mode == "detail",
         )
-    detailed = "0 1 2 23 8 4 6 24 25 26 27 28 5 16 9 34"
     multicast_enabled = mode in {"default", "hybrid", "detail", "fallback"}
     hybrid = mode in {"default", "hybrid", "detail"}
     if multicast_enabled or mode == "unresolved":
@@ -215,13 +227,24 @@ def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tm
             (tmp_path / OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME).read_text()
         )
         assert any(row["rloc16"] == "0x1000" for row in ff03_snapshot)
+    roster = {"0011223344556670", "001122334455667a"}
+    assert timeline[1] == roster
     if hybrid:
+        assert timeline[2:5] == [roster, roster, roster | {"0011223344556677"}]
+        assert mtimes[3] == mtimes[2]
+        assert 'stage="multicast-nodes"' in caplog.text
+        assert 'disposition="unchanged"' in caplog.text
+        assert timeline[5] == roster | {"0011223344556677", "0011223344556678"}
+        assert timeline[5] == _checkpoint_timeline(checkpoint)
+        if mode == "default":
+            assert timeline[5] == _checkpoint_timeline(output)
         assert "multicast_fast_skips=1" in caplog.text
         assert "multicast_nodes_responders=3" in caplog.text
     elif mode == "fallback":
+        assert timeline[5:7] == [roster, roster | {"0011223344556679"}]
         assert "multicast_nodes_responders=0" in caplog.text
         assert "ff03_fallback_ran=true" in caplog.text
-        assert "ff03_fallback_responders=1" in caplog.text
+        assert "ff03_fallback_responders=2" in caplog.text
     summaries = [
         record.getMessage() for record in caplog.records
         if 'event="collector_summary"' in record.getMessage()
@@ -254,6 +277,51 @@ def test_fetch_all_multicast_nodes_sequence_and_coverage(monkeypatch, caplog, tm
     if mode == "unresolved":
         assert "multicast_nodes_ran=false" in caplog.text
         assert 'reason_code="prefix-mismatch"' in caplog.text
+
+
+def test_aggregate_checkpoint_matches_cli_merge_on_identity_changes(tmp_path, caplog, monkeypatch):
+    a, b, c = ("00112233445566" + suffix for suffix in ("77", "78", "79"))
+    topology = {"0x1001": {"rloc16": "0x1001", "extaddr": "found-0x1001"}}
+    owners = {}
+    path = tmp_path / "td-otbr-cli-networkdiag-fetch-all.partial.json"
+    checkpoint = networkdiag._AggregateCheckpoint(topology, owners, path, None)
+    caplog.set_level(logging.INFO)
+
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(networkdiag, "save_json_atomic", fail_write)
+        with pytest.raises(OSError, match="disk full"):
+            checkpoint.save("multicast")
+    assert not path.exists()
+    checkpoint.save("multicast")
+    assert json.loads(path.read_text())[0]["rloc16"] == "0x1001"
+    original_mtime = path.stat().st_mtime_ns
+    topology["0x1001"]["unserialized_field"] = True
+    checkpoint.save("multicast")
+    assert path.stat().st_mtime_ns == original_mtime
+
+    promoted = {"rloc16": "0x1001", "extaddr": a}
+    checkpoint.overlay([promoted], "multicast-network")
+    assert _checkpoint_timeline(path) == {a}
+    assert topology["0x1001"]["extaddr"] == "found-0x1001"
+    networkdiag._upsert_device_record(topology, promoted, owners)
+
+    moved = {"rloc16": "0x1002", "extaddr": a}
+    first = {"rloc16": "0x1003", "extaddr": b}
+    second = {"rloc16": "0x1003", "extaddr": c}
+    checkpoint.overlay([moved, first], "multicast-nodes")
+    assert _checkpoint_timeline(path) == {a, b}
+    checkpoint.overlay([moved, first, second], "multicast-nodes")
+    assert _checkpoint_timeline(path) == {a, c}
+    assert 'records=1 disposition="withdrawn"' in caplog.text
+
+    for record in (moved, second):
+        networkdiag._upsert_device_record(topology, record, owners)
+    final = tmp_path / OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME
+    networkdiag.save_topology_to_json_file(topology, final)
+    assert _checkpoint_timeline(path) == _checkpoint_timeline(final)
 
 
 @dataclass(frozen=True)
@@ -953,6 +1021,7 @@ def test_networkdiag_fetch_all_persists_internal_collections_before_return(
         final_output_path=None,
         collection_context=None,
         attempt_levels=networkdiag.MULTICAST_NETWORK_ATTEMPT_LEVELS,
+        on_attempt=None,
     ):
         internal_calls.append(
             ("multicast", checkpoint_filepath, final_output_path, attempt_levels)

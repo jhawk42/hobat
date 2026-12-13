@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 from uuid import UUID
@@ -13,6 +15,7 @@ import otbr_restapi_diagnostics as dispatcher
 import otbr_restapi_util as rest
 import td_cli
 from td_const import OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+from td_logging import CLI_LOG_NAME
 from td_device_fields import normalize_input_record
 from td_unified_dataset import _extract
 
@@ -626,7 +629,8 @@ def test_trial_and_raw_stdout_leave_snapshot_unchanged(wire, tmp_path, caplog, c
     assert payload["raw"][0]["action"]["data"]["id"] == uid(101)
     assert "attributes" not in payload["items"][0]
     assert snapshot.read_bytes() == PREVIOUS
-    assert set(tmp_path.iterdir()) == before
+    log_path = tmp_path / CLI_LOG_NAME
+    assert set(tmp_path.iterdir()) - {log_path} == before - {log_path}
     assert sum(call[0] == "POST" for call in calls) == 2
     for secret in (NETWORK_KEY, PSKC):
         assert secret not in stdout + stderr + json.dumps(outcome) + caplog.text
@@ -809,7 +813,7 @@ def test_hybrid_dispatch_orders_stages_and_skips_a2_when_routers_are_covered(mon
     dispatcher.dispatch_diagnostics(client, args, False, None)
 
     assert calls == [
-        "inventory", "clear", ("ff03::1", ["A1"]), "scope",
+        "clear", ("ff03::1", ["A1"]), "inventory", "scope",
         (FF33, ["L1", "L2", "L3"]),
         "scope", "unicast",
     ]
@@ -846,16 +850,223 @@ def test_hybrid_dispatch_stops_without_unicast_when_action_may_be_active(monkeyp
     assert "unicast" not in calls and "scope" not in calls
 
 
-def test_fetch_all_runs_hybrid_by_default(monkeypatch):
+def _checkpoint_timeline(path):
+    return {row["extAddress"] for row in json.loads(path.read_text())} if path.exists() else set()
+
+
+@pytest.mark.parametrize("case, digest", [
+    ("hybrid", "f7daa4853f547465a62cc68f23075c663d713e7edd71c43c464c2a722f6c6c9a"),
+    ("items", "fb2e689106e52778a3deb90c54dd5b6e86a479a898f0b69b02cb4eb55a1157c6"),
+    ("unicast", "301f9b64180a95337d24eb507e46fe1fed1cdb800f9806949e9f72d1cac2d5a5"),
+    ("raw", "1febe52cbcd4649be0bad519e82d92de8ffc6dfcf35fc9d23cb2d941be0c0f2d"),
+    ("topology", "fb2e689106e52778a3deb90c54dd5b6e86a479a898f0b69b02cb4eb55a1157c6"),
+    ("topology-no-enrich", "fb2e689106e52778a3deb90c54dd5b6e86a479a898f0b69b02cb4eb55a1157c6"),
+])
+def test_diagnostics_checkpoint_final_byte_baseline(monkeypatch, tmp_path, case, digest):
+    import otbr_restapi_topology as topology
+
     ladders = {"A1": mc("A1", RICH_ROUTER), "L1": mc("L1", mtd()), "L2": mc("L2"), "L3": mc("L3")}
-    client, calls, captured = _hybrid_client(monkeypatch, ladders, [scope(), scope()])
+    client, _, _ = _hybrid_client(monkeypatch, ladders, [scope(), scope()])
+    monkeypatch.setattr(dispatcher.time, "monotonic", lambda: 10.0)
+    checkpoint = tmp_path / "td-otbr-restapi-diagnostics-fetch-all.partial.json"
+    timeline = []
+
+    def sweep(_devices, *, on_checkpoint, on_pass_checkpoint, multicast_coverage, **kwargs):
+        rows = [{"extAddress": ROUTER, "rloc16": "0x0400",
+                 "networkData": {"prefixes": [{"borderRouter": [{"rloc16": "0x0400"}]}]}}]
+        on_pass_checkpoint(rows, 1, 2, ROUTER, "fast")
+        timeline.append(checkpoint.read_bytes())
+        on_checkpoint(rows, 1, 2, ROUTER, "completed")
+        timeline.append(checkpoint.read_bytes())
+        rows.append(multicast_coverage.item(multicast_coverage.records[MTD])
+                    if multicast_coverage else mtd())
+        on_checkpoint(rows, 2, 2, MTD, "completed")
+        timeline.append(checkpoint.read_bytes())
+        return {"items": rows, "deviceResults": [], "attemptedCount": 2}
+
+    monkeypatch.setattr(client, "fetch_all_devices_diagnostics", sweep)
+    output = tmp_path / OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+    if case.startswith("topology"):
+        monkeypatch.setattr(client, "list_devices", lambda **kwargs: [{"id": ROUTER, "role": "router"}])
+        flags = ["--no-enrich-mac-counters"] if case.endswith("no-enrich") else []
+        args = cli.build_parser().parse_args([
+            "topology", "--skip-devices", "--skip-mesh-diagnostics", "--no-update-devices", *flags,
+        ])
+        args.td_data_dir = tmp_path
+        topology.dispatch_topology(client, args, raw_arg=False)
+    else:
+        flags = {"items": ["--items-only"], "unicast": ["--no-multicast-hybrid"]}.get(case, [])
+        args = cli.build_parser().parse_args(["diagnostics", "fetch-all", *flags])
+        args.resolved_output_path = str(output)
+        dispatcher.dispatch_diagnostics(client, args, case == "raw", None)
+    outcome = output.with_name(output.stem + ".outcome.json")
+    values = [output.read_bytes(), outcome.read_bytes()]
+    if case in {"unicast", "raw"}:
+        values.extend(timeline)
+    assert hashlib.sha256(b"\0".join(values)).hexdigest() == digest
+
+
+def test_fetch_all_runs_hybrid_by_default(monkeypatch, tmp_path):
+    ladders = {"A1": mc("A1", RICH_ROUTER), "L1": mc("L1", mtd()), "L2": mc("L2"), "L3": mc("L3")}
     args = cli.build_parser().parse_args(["diagnostics", "fetch-all", "--items-only"])
+    output = tmp_path / OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+    args.resolved_output_path = str(output)
+    checkpoint = output.with_name(output.stem + ".partial.json")
+    timeline = []
+
+    def level(group, *, level, **kwargs):
+        timeline.append((level, _checkpoint_timeline(checkpoint)))
+        return ladders[level]
+
+    client, calls, captured = _hybrid_client(monkeypatch, ladders, [scope(), scope()])
+    monkeypatch.delattr(client, "fetch_multicast_diagnostics_ladder")
+    monkeypatch.setattr(client, "fetch_multicast_diagnostics", level)
+    refresh_inventory = client.fetch_device_collection
+
+    def inventory(**kwargs):
+        timeline.append(("inventory", _checkpoint_timeline(checkpoint)))
+        return refresh_inventory(**kwargs)
+
+    monkeypatch.setattr(client, "fetch_device_collection", inventory)
     dispatcher.dispatch_diagnostics(client, args, False, None)
-    assert calls[:3] == ["inventory", "clear", ("ff03::1", ["A1"])] and calls[-1] == "unicast"
+    assert calls[:2] == ["clear", "inventory"] and calls[-1] == "unicast"
+    # A1 checkpoint is published before the slow inventory refresh starts.
+    assert timeline[:2] == [("A1", set()), ("inventory", {ROUTER})]
+    del timeline[1]
+    assert timeline == [("A1", set()), *((name, {ROUTER}) for name in ("L1", "L2", "L3"))]
+    assert _checkpoint_timeline(checkpoint) == {ROUTER, MTD}
     assert captured["multicast_coverage"] is not None and captured["clear_diagnostics"] is False
 
 
-def test_topology_runs_hybrid_by_default(monkeypatch, tmp_path):
+@pytest.mark.parametrize("scope_result", ["changed", "failed", "no-post", "verified", "stopped"])
+def test_hybrid_checkpoint_publishes_only_verified_scope(monkeypatch, tmp_path, scope_result):
+    a1 = mtd()
+    a2 = RICH_ROUTER
+    unverified_fields = {"eui": "8765432100abcdef"}
+    l1 = mc("L1", mtd(**unverified_fields), mtd(FTD, "0x0402"))
+    l2, l3 = mc("L2"), mc("L3")
+    if scope_result == "no-post":
+        l1.post_attempted = l2.post_attempted = l3.post_attempted = False
+    if scope_result == "stopped":
+        l1 = mc("L1", outcome="poll-timeout")
+    ladders = {"A1": mc("A1", a1), "A2": mc("A2", a2), "L1": l1, "L2": l2, "L3": l3}
+    after = {"changed": scope(ext_pan_id="fedcba0987654321"),
+             "failed": rest.OTBRConnectionError("offline")}.get(scope_result, scope())
+    client, calls, _ = _hybrid_client(monkeypatch, ladders, [scope(), after])
+    output = tmp_path / OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+    partial = output.with_name(output.stem + ".partial.json")
+    args = cli.build_parser().parse_args(["diagnostics", "fetch-all"])
+    args.resolved_output_path = str(output)
+    original_scope = client.read_multicast_scope
+    timeline = []
+    early_payloads = []
+
+    def record_before_verification(stage):
+        timeline.append((stage, _checkpoint_timeline(partial)))
+        early_payloads.extend(json.loads(partial.read_text()) if partial.exists() else [])
+
+    def read_scope(**kwargs):
+        record_before_verification("scope")
+        return original_scope(**kwargs)
+
+    def ladder(group, *, levels, **kwargs):
+        record_before_verification(levels[0][0])
+        return [ladders[name] for name, _ in levels]
+
+    def sweep(_devices, *, multicast_coverage, on_checkpoint, **kwargs):
+        timeline.append(("sweep", _checkpoint_timeline(partial)))
+        rows = [multicast_coverage.item(record) for record in multicast_coverage.records.values()]
+        on_checkpoint(rows, 1, 1, MTD, "completed")
+        return {"items": rows, "deviceResults": [], "attemptedCount": 0}
+
+    monkeypatch.setattr(client, "read_multicast_scope", read_scope)
+    monkeypatch.setattr(client, "fetch_multicast_diagnostics_ladder", ladder)
+    monkeypatch.setattr(client, "fetch_all_devices_diagnostics", sweep)
+    if scope_result == "stopped":
+        with pytest.raises(rest.OTBRActionError, match="poll-timeout"):
+            dispatcher.dispatch_diagnostics(client, args, False, None)
+        assert not output.exists()
+    else:
+        dispatcher.dispatch_diagnostics(client, args, False, None)
+        assert timeline[-1] == ("sweep", {MTD, ROUTER} | ({FTD} if scope_result == "verified" else set()))
+    assert timeline[:4] == [
+        ("A1", set()), ("A2", {MTD}), ("scope", {MTD, ROUTER}), ("L1", {MTD, ROUTER}),
+    ]
+    assert calls.count("scope") == (1 if scope_result in {"no-post", "stopped"} else 2)
+    assert all(row["extAddress"] != FTD and "eui" not in row
+               and all(stage.startswith("A") for stage in row["collection"]["stages"])
+               for row in early_payloads)
+    row = next(row for row in json.loads(partial.read_text()) if row["extAddress"] == MTD)
+    if scope_result == "verified":
+        assert row["eui"] == unverified_fields["eui"]
+        assert "L1" in row["collection"]["stages"]
+    else:
+        assert "eui" not in row
+        assert row["collection"]["stages"] == ["A1"]
+        assert FTD not in _checkpoint_timeline(partial)
+
+
+@pytest.mark.parametrize("stage", ["A2", "L1"])
+def test_overlay_withdraws_conflicting_seed_and_unicast_can_replace_it(tmp_path, caplog, stage):
+    path = tmp_path / "diagnostics.partial.json"
+    caplog.set_level(logging.INFO)
+    overlay = dispatcher._DiagnosticCheckpointOverlay(lambda rows: None, path, "test", raw=False)
+    first = mc("A1", mtd())
+    overlay.seed(rest.build_multicast_coverage([first]), "hybrid-A1")
+    assert _checkpoint_timeline(path) == {MTD}
+    overlay.seed(rest.build_multicast_coverage([first, mc(stage, mtd(rloc="0x0801"))]), "hybrid-next")
+    assert json.loads(path.read_text()) == []
+    assert 'records=1 disposition="withdrawn"' in caplog.text
+    overlay.write([mtd(rloc="0x0c01")], "device")
+    assert json.loads(path.read_text())[0]["rloc16"] == "0x0c01"
+
+
+def test_overlay_retry_order_isolation_and_detail_replacement(monkeypatch, tmp_path):
+    path = tmp_path / "diagnostics.partial.json"
+    coverage = rest.build_multicast_coverage([mc("A1", mtd(), mtd(FTD, "0x0402"), RICH_ROUTER)])
+    original = dispatcher.save_checkpoint_json
+    attempts = []
+
+    def save(payload, *args, **kwargs):
+        attempts.append(payload)
+        if len(attempts) == 1:
+            raise OSError("disk full")
+        return original(payload, *args, **kwargs)
+
+    def enrich(rows):
+        for row in rows:
+            if "mode" in row:
+                row["mode"]["tag"] = "prepared"
+
+    monkeypatch.setattr(dispatcher, "save_checkpoint_json", save)
+    overlay = dispatcher._DiagnosticCheckpointOverlay(
+        enrich, path, "test", raw=False, device_ids=[MTD.upper(), FTD],
+    )
+    overlay.seed(coverage, "hybrid-A1")
+    assert not path.exists()
+    overlay.seed(coverage, "hybrid-A1")
+    assert attempts[0] == attempts[1]
+    assert _checkpoint_timeline(path) == {MTD, FTD}
+    assert "tag" not in coverage.records[MTD]["mode"]
+
+    # Use independent copies of live items, as a diagnostic reply would.
+    rows = [json.loads(json.dumps(coverage.item(coverage.records[ext]))) for ext in (FTD, MTD)]
+    overlay.write(rows[:1], "device")
+    overlay.write(rows, "device")
+    assert len(attempts) == 2
+    rows[1] = mtd(rloc="0x0801")
+    rows.append(mtd(ORPHAN, "0x0403"))
+    overlay.write(rows, "pass:fast")
+    assert [row["extAddress"] for row in attempts[-1]] == [MTD, FTD, ORPHAN]
+    assert attempts[-1][0]["rloc16"] == "0x0801"
+    rows[-1] = {"vendorName": "detail"}
+    overlay.write(rows, "pass:detail")
+    assert [row["extAddress"] for row in attempts[-1]] == [MTD, FTD, ORPHAN]
+    assert attempts[-1][-1] == {"extAddress": ORPHAN, "rloc16": "0x0403", "vendorName": "detail"}
+    assert rows[-1] == {"vendorName": "detail"}
+
+
+def test_topology_runs_hybrid_by_default(monkeypatch, tmp_path, caplog):
     import otbr_restapi_topology as topology
 
     ladders = {"A1": mc("A1", RICH_ROUTER), "L1": mc("L1", mtd()), "L2": mc("L2"), "L3": mc("L3")}
@@ -872,6 +1083,20 @@ def test_topology_runs_hybrid_by_default(monkeypatch, tmp_path):
         "topology", "--skip-devices", "--skip-mesh-diagnostics", "--no-update-devices",
     ])
     args.td_data_dir = tmp_path
+    output = tmp_path / OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+    checkpoint = output.with_name(output.stem + ".partial.json")
+    before_unicast = []
+    caplog.set_level(logging.INFO)
+
+    def sweep(_devices, *, on_checkpoint, **kwargs):
+        calls.append("unicast")
+        captured.update(kwargs)
+        before_unicast.append(_checkpoint_timeline(checkpoint))
+        rows = [mtd(rloc="0x0801")]
+        on_checkpoint(rows, 1, 1, MTD, "completed")
+        return {"items": rows, "deviceResults": [], "attemptedCount": 1}
+
+    monkeypatch.setattr(client, "fetch_all_devices_diagnostics", sweep)
 
     topology.dispatch_topology(client, args, raw_arg=False)
 
@@ -880,9 +1105,50 @@ def test_topology_runs_hybrid_by_default(monkeypatch, tmp_path):
     assert calls[-1] == "unicast"
     assert captured["multicast_coverage"] is not None
     assert captured["clear_diagnostics"] is False
+    assert before_unicast == [{ROUTER, MTD}]
+    assert _checkpoint_timeline(checkpoint) == {ROUTER, MTD}
+    assert 'stage="diagnostics.hybrid-A1"' in caplog.text
+    assert 'stage="diagnostics.hybrid-ff33"' in caplog.text
     outcome = saved["td-otbr-restapi-diagnostics-fetch-all.outcome.json"]
     assert outcome["clearedDiagnostics"] is True
     assert outcome["multicastHybrid"]["groups"]["ff03"] == "ff03::1"
+
+
+@pytest.mark.parametrize("topology_run", [False, True])
+def test_retained_final_leaves_newer_hybrid_checkpoint(monkeypatch, tmp_path, topology_run):
+    import otbr_restapi_topology as topology
+    from td_webserver import _build_checkpoint_poll_metadata
+
+    ladders = {"A1": mc("A1", RICH_ROUTER), "L1": mc("L1"), "L2": mc("L2"), "L3": mc("L3")}
+    client, _, _ = _hybrid_client(monkeypatch, ladders, [scope(), scope()])
+    output = tmp_path / OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME
+    checkpoint = output.with_name(output.stem + ".partial.json")
+    output.write_bytes(PREVIOUS)
+    os.utime(output, (100, 100))
+
+    def sweep(_devices, *, on_checkpoint, **kwargs):
+        rows = []
+        on_checkpoint(rows, 1, 1, ROUTER, "skipped")
+        return {"items": rows, "deviceResults": [
+            {"skipReasonCode": "unresolved_mesh_local_iid", "status": "skipped"},
+        ], "attemptedCount": 0}
+
+    monkeypatch.setattr(client, "fetch_all_devices_diagnostics", sweep)
+    if topology_run:
+        monkeypatch.setattr(client, "list_devices", lambda **kwargs: [{"id": ROUTER, "role": "router"}])
+        args = cli.build_parser().parse_args([
+            "topology", "--skip-devices", "--skip-mesh-diagnostics", "--no-update-devices",
+        ])
+        args.td_data_dir = tmp_path
+        topology.dispatch_topology(client, args, raw_arg=False)
+    else:
+        args = cli.build_parser().parse_args(["diagnostics", "fetch-all"])
+        args.resolved_output_path = str(output)
+        dispatcher.dispatch_diagnostics(client, args, False, None)
+
+    assert output.read_bytes() == PREVIOUS
+    assert _checkpoint_timeline(checkpoint) == {ROUTER}
+    assert _build_checkpoint_poll_metadata(output.name, tmp_path)["checkpoint_is_newer_than_final"]
 
 
 @pytest.mark.parametrize("flags", [

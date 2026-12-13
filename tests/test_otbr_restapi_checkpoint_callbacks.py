@@ -186,7 +186,7 @@ def test_topology_wires_fast_pass_checkpoint_to_canonical_snapshot(tmp_path) -> 
     )
 
     with patch.object(
-        topology_module, "_write_checkpoint_best_effort"
+        diagnostics_module, "_write_checkpoint_best_effort"
     ) as checkpoint_write, patch.object(
         topology_module,
         "emit_rest_payload_output",

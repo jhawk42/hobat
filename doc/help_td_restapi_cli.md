@@ -517,7 +517,7 @@ even with debug or the Thread-secret logging override.
 
 #### `diagnostics fetch-all`
 
-Fetch diagnostics for all known devices (or a given list), one device at a time. The device list is automatically refreshed via `updateDeviceCollectionTask` before fetching (pass `--no-update-devices` to skip). MAC counter enrichment and per-device progress are on by default.
+Fetch diagnostics for all known devices (or a given list), one device at a time. The device list is automatically refreshed via `updateDeviceCollectionTask` before unicast fetching (pass `--no-update-devices` to skip); with the multicast hybrid it runs after level A1. MAC counter enrichment and per-device progress are on by default.
 
 ```
 diagnostics fetch-all [--device-ids ID ...]
@@ -589,8 +589,18 @@ child request: fast does not request `macCounters`, and neither pass requests
 `threadStackVersion` or `mleCounters`. Missing evidence stays absent in health
 evaluation. With both MTD passes enabled, fast runs first and detail is still
 requested after a fast success; up to four actions per MTD child are possible.
-Successful fast data is atomically checkpointed before detail begins. If
-detail fails, the fast data remains selected. When the same-run response and
+Successful fast data is atomically checkpointed before detail begins. With
+the multicast hybrid, the checkpoint already includes non-conflicting
+responders from `ff03` (`hybrid-A1`, and `hybrid-A2` if run). It adds `ff33`
+responders once (`hybrid-ff33`), only after the network-scope recheck succeeds
+and matches. Sweep results replace matching rows without dropping the other
+responders. An incomplete multicast reply may appear temporarily even if a
+failed unicast query leaves that device out of the final dataset.
+`unchanged` means no rewrite; `withdrawn` means a later verified level flagged
+a multicast-only row as conflicting and removed it. A subsequent unicast
+success can add it back. Non-hybrid and raw checkpoint behavior is unchanged.
+
+If detail fails, the fast data remains selected. When the same-run response and
 identity qualify, the device's effective status is `completed`, while
 `originalStatus`, the failed pass, and its attempts remain visible. A
 contradictory identity or another unresolved failure remains partial.
@@ -695,9 +705,10 @@ flag it turns itself off (logged) for those unsupported options and for
 requests; an explicit `--multicast-hybrid` with unsupported options is a
 usage error.
 
-- **Order:** device refresh, one diagnostics clear (unless
-  `--preserve-diagnostics`), `ff03::1` level A1 (recommended TLVs), `ff03::1`
-  level A2 (router medium TLVs, only when an inventory router is still not
+- **Order:** one diagnostics clear (unless `--preserve-diagnostics`),
+  `ff03::1` level A1 (recommended TLVs), device refresh (deferred until after
+  A1 so the `hybrid-A1` checkpoint is not delayed by the ~30 s refresh),
+  `ff03::1` level A2 (router medium TLVs, only when an inventory router is still not
   covered), then `ff33` levels L1–L3 on the verified mesh-local prefix, then
   unicast for uncovered devices and RLOC child expansion. If the `ff33` scope
   cannot be read, or changes during the ladder, the `ff33` results are not
@@ -1324,6 +1335,10 @@ Commands with an automatic or explicit output path may atomically update a
 sibling `.partial.json` checkpoint while collection is running. The web server
 exposes checkpoint metadata to the dashboard for progressive rendering. A
 checkpoint is transient and does not replace the mandatory final output.
+The topology diagnostics step uses the same hybrid overlay, with stages
+`diagnostics.hybrid-A1`, `diagnostics.hybrid-A2`, and `diagnostics.hybrid-ff33`.
+If a run retains the prior final, a newer checkpoint can still appear during
+a subsequent active job until it is replaced; the retained final is unchanged.
 
 Action POST requests are single-attempt because the OTBR action API has no idempotency key. A lost POST response is reported as `indeterminate_enqueue`; the client does not blindly create a replacement action. Idempotent reads may use bounded transport retries.
 

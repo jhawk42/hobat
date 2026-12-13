@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import sys
@@ -25,6 +27,7 @@ from otbr_restapi_util import (
     MULTICAST_HYBRID_FF03_LEVELS,
     MULTICAST_HYBRID_ROUTER_MIN_TLVS,
     MulticastLevelResult,
+    MulticastCoverage,
     MulticastScope,
     RECOMMENDED_DIAGNOSTIC_TLVS,
     RLOC_EXPANSION_PROGRESS_PREFIX,
@@ -60,7 +63,11 @@ from td_record_merge import append_merge_conflict
 from td_logging import format_event, log_event, redact_sensitive_text
 from otbr_restapi_outcomes import diagnostic_outcome_views
 from td_collection_outcomes import log_outcome_summary
-from td_restapi_diagnostic_recovery import REST_DIAGNOSTIC_RECOVERY_VERSION
+from td_restapi_diagnostic_recovery import (
+    REST_DIAGNOSTIC_RECOVERY_VERSION,
+    _diagnostic_identity_view,
+    _usable_ext_address,
+)
 from util_data import (
     CollectionWriteOutcome,
     create_checkpoint_filename,
@@ -470,6 +477,20 @@ def fetch_all_with_fallback(
     return results
 
 
+def _checkpoint_payload(payload: Any) -> Any:
+    def normalize_rows(rows: list[Any]) -> list[Any]:
+        return [
+            normalize_input_record(record, source="rest") if isinstance(record, dict) else record
+            for record in rows
+        ]
+
+    if isinstance(payload, list):
+        payload = normalize_rows(payload)
+    elif isinstance(payload, dict) and isinstance(payload.get("items"), list):
+        payload = {**payload, "items": normalize_rows(payload["items"])}
+    return convert_keys_to_camel_case(payload)
+
+
 def _write_checkpoint_best_effort(
     payload: Any,
     checkpoint_path: Path,
@@ -477,31 +498,19 @@ def _write_checkpoint_best_effort(
     stage: str,
     *,
     raw: bool = False,
-) -> None:
+    allow_empty: bool = False,
+    should_write: Callable[[Any], bool] | None = None,
+) -> bool:
     try:
-        if raw:
-            payload_to_save = payload
-        elif isinstance(payload, list):
-            payload_to_save = [
-                normalize_input_record(record, source="rest")
-                if isinstance(record, dict) else record
-                for record in payload
-            ]
-        elif isinstance(payload, dict) and isinstance(payload.get("items"), list):
-            payload_to_save = {
-                **payload,
-                "items": [
-                    normalize_input_record(record, source="rest")
-                    if isinstance(record, dict) else record
-                    for record in payload["items"]
-                ],
-            }
-        else:
-            payload_to_save = payload
+        payload_to_save = payload if raw else _checkpoint_payload(payload)
+        if should_write is not None and not should_write(payload_to_save):
+            log_event("checkpoint", source=_SOURCE, command=command_name, stage=stage,
+                      output=str(checkpoint_path), records=len(payload), disposition="unchanged")
+            return False
         written = save_checkpoint_json(
-            payload_to_save if raw else convert_keys_to_camel_case(payload_to_save),
+            payload_to_save,
             checkpoint_path,
-            CollectionWriteOutcome.partial(has_usable_data=bool(payload)),
+            CollectionWriteOutcome.partial(has_usable_data=bool(payload) or allow_empty),
             writer=save_json_atomic,
         )
         if written:
@@ -521,6 +530,7 @@ def _write_checkpoint_best_effort(
             ),
             disposition="written" if written else "skipped_unusable",
         )
+        return written
     except (OSError, ValueError, TypeError) as exc:
         log_event(
             "checkpoint", source=_SOURCE, command=command_name, stage=stage,
@@ -535,6 +545,99 @@ def _write_checkpoint_best_effort(
             type(exc).__name__,
             _safe_legacy_field(exc),
         )
+        return False
+
+
+class _DiagnosticCheckpointOverlay:
+    def __init__(
+        self, prepare_live: Callable[[list[Any]], None], path: Path | None, command: str,
+        *, raw: bool, device_ids: Sequence[str] | None = None,
+    ) -> None:
+        self._prepare_live = prepare_live
+        self._path = path
+        self._command = command
+        self._raw = raw
+        self._selected = {_usable_ext_address(value) for value in device_ids} if device_ids else None
+        self._seed: dict[str, Any] = {}
+        self._results: list[Any] = []
+        self._identity_by_index: dict[int, tuple[str, Any]] = {}
+        self._active = False
+        self._fingerprint: bytes | None = None
+        self._published: set[str] = set()
+        self._withdrawals: set[str] = set()
+
+    def seed(self, coverage: MulticastCoverage, stage: str) -> None:
+        if self._path is None or self._raw:
+            return
+        for address in coverage.conflicted.intersection(self._seed):
+            del self._seed[address]
+            self._withdrawals.add(address)
+        fresh = {
+            address: deepcopy(coverage.item(record))
+            for address, record in coverage.records.items()
+            if address not in coverage.conflicted
+            and (self._selected is None or address in self._selected)
+        }
+        prepared = list(fresh.values())
+        self._prepare_live(prepared)
+        self._seed.update(zip(fresh, prepared))
+        self._active = self._active or bool(self._seed)
+        if self._active:
+            self._write_overlay(stage)
+
+    def write(self, results: list[Any], stage: str) -> None:
+        if self._path is None:
+            return
+        self._prepare_live(results)
+        if not self._active:
+            _write_checkpoint_best_effort(results, self._path, self._command, stage, raw=self._raw)
+            return
+        self._results = results
+        self._write_overlay(stage)
+
+    def _write_overlay(self, stage: str) -> None:
+        if self._path is None:
+            return
+        rows: dict[str | int, Any] = {**deepcopy(self._seed)}
+        identities: dict[int, tuple[str, Any]] = {}
+        for index, result in enumerate(deepcopy(self._results)):
+            view = _diagnostic_identity_view(result)
+            address = _usable_ext_address(view.get("extAddress"))
+            rloc = view.get("rloc16")
+            prior = self._identity_by_index.get(index)
+            if address is None and prior is not None and isinstance(view, dict):
+                address, prior_rloc = prior
+                view["extAddress"] = address
+                if rloc is None and prior_rloc is not None:
+                    view["rloc16"] = rloc = prior_rloc
+            if address is not None:
+                identities[index] = (address, rloc)
+            rows[index if address is None else address] = result
+
+        payload = list(rows.values())
+        addresses = {address for address in rows if isinstance(address, str)}
+        withdrawn = (self._withdrawals & self._published) - addresses
+        fingerprint: bytes | None = None
+
+        def should_write(prepared: Any) -> bool:
+            nonlocal fingerprint
+            fingerprint = hashlib.sha256(json.dumps(prepared, sort_keys=True).encode()).digest()
+            return fingerprint != self._fingerprint
+
+        written = _write_checkpoint_best_effort(
+            payload, self._path, self._command, stage,
+            allow_empty=bool(withdrawn), should_write=should_write,
+        )
+        if written or (fingerprint is not None and fingerprint == self._fingerprint):
+            self._identity_by_index = identities
+        if written:
+            self._fingerprint = fingerprint
+            self._published = addresses
+            if withdrawn:
+                log_event("checkpoint", source=_SOURCE, command=self._command, stage=stage,
+                          output=str(self._path), records=len(withdrawn), disposition="withdrawn")
+                logging.debug("Withdrawn conflicting multicast addresses: %s", sorted(withdrawn))
+            self._withdrawals.clear()
 
 
 def _has_unresolved_iid_skip(outcome: dict[str, Any]) -> bool:
@@ -744,11 +847,16 @@ def _dispatch_diagnostics_fetch(
 def _run_multicast_hybrid(
     client: OTBRRestApiClient,
     args: argparse.Namespace,
-    devices: Sequence[Any],
+    devices: Sequence[Any] | Callable[[], Sequence[Any]],
     *,
     command: str = _DIAGNOSTICS_COMMAND,
-) -> tuple[Any, dict[str, Any]]:
-    """Collect ff03 and ff33 replies before unicast; stop if an action may still be active."""
+    on_coverage: Callable[[MulticastCoverage, str], None] | None = None,
+) -> tuple[MulticastCoverage, dict[str, Any]]:
+    """Collect ff03 and ff33 replies before unicast; stop if an action may still be active.
+
+    A callable ``devices`` is resolved after A1 so its first checkpoint is not delayed by
+    inventory refresh; that time is excluded from ``multicastElapsedS``.
+    """
     started = time.monotonic()
     ff03 = TD_THREAD_MULTICAST_ADDRESSES_MESH_LOCAL_ALL_FTDS_AND_MEDS
     task_timeout = args.task_timeout
@@ -759,11 +867,7 @@ def _run_multicast_hybrid(
         max_results=MULTICAST_DIAGNOSTICS_DEFAULT_MAX_RESULTS,
     )
     ff03_levels, ff33_levels = levels[:2], levels[2:]
-    routers = [
-        device["id"] for device in devices
-        if isinstance(device, dict) and isinstance(device.get("id"), str)
-        and str(device.get("role") or "").lower() in ("router", "leader")
-    ]
+    inventory_elapsed = 0.0
     expand = bool(getattr(args, "children_expand_by_rloc", True))
     results: list[MulticastLevelResult] = []
     stages: dict[str, Any] = {}
@@ -804,13 +908,27 @@ def _run_multicast_hybrid(
 
     results += run(ff03, "all-ftds-and-meds", ff03_levels[:1])
     a1 = build_multicast_coverage(results)
+    if on_coverage is not None:
+        on_coverage(a1, "hybrid-A1")
+    if callable(devices):
+        inventory_started = time.monotonic()
+        devices = devices()
+        inventory_elapsed = time.monotonic() - inventory_started
+    routers = [
+        device["id"] for device in devices
+        if isinstance(device, dict) and isinstance(device.get("id"), str)
+        and str(device.get("role") or "").lower() in ("router", "leader")
+    ]
     uncovered = [ext for ext in routers if a1.router_record(ext, require_child_table=expand) is None]
     if uncovered:
         results += run(ff03, "all-ftds-and-meds", ff03_levels[1:])
+        if on_coverage is not None:
+            on_coverage(build_multicast_coverage(results), "hybrid-A2")
     else:
         stages["A2"] = "skipped-all-routers-covered"
 
     ff33_results: list[MulticastLevelResult] = []
+    ff33_scope_verified = False
     ff33_group: str | None = None
     scope_meta: dict[str, Any] = {}
     try:
@@ -833,6 +951,8 @@ def _run_multicast_hybrid(
                 scope_meta["scopeAfter"] = {"error": str(exc)}
             if scope_failure is not None:
                 stages["B"] = f"discarded-{scope_failure}"
+            else:
+                ff33_scope_verified = True
         if "B" not in stages:
             results += ff33_results
     ladder = merge_multicast_ladder_results([*results, *(ff33_results if "B" in stages else [])])
@@ -840,9 +960,15 @@ def _run_multicast_hybrid(
         "groups": {"ff03": ff03, "ff33": ff33_group},
         "routerRule": f"more than {MULTICAST_HYBRID_ROUTER_MIN_TLVS} ff03 TLVs",
         "stages": stages, "ladder": ladder["ladder"], "conflicts": ladder["conflicts"],
-        "multicastElapsedS": time.monotonic() - started, **scope_meta,
+        "multicastElapsedS": time.monotonic() - started - inventory_elapsed, **scope_meta,
     }
-    return build_multicast_coverage(results), meta
+    # No POST means no verified reply; keep the original ladder metadata.
+    coverage = build_multicast_coverage(
+        results if ff33_scope_verified else [result for result in results if result.level.startswith("A")]
+    )
+    if ff33_scope_verified and on_coverage is not None:
+        on_coverage(coverage, "hybrid-ff33")
+    return coverage, meta
 
 
 def _hybrid_summary(
@@ -946,43 +1072,34 @@ def _dispatch_diagnostics_fetch_all(
         child_options["retry_enabled"],
     )
 
-    if do_update:
-        devices = client.fetch_device_collection(
-            device_count=getattr(args, "device_count", 255),
-            items_only=True,
-        )
-    else:
-        devices = client.list_devices(raw=False)
-
     requested_device_ids = getattr(args, "device_ids", None)
-    if requested_device_ids:
+
+    def load_selected_devices() -> list[Any]:
+        if do_update:
+            devices = client.fetch_device_collection(
+                device_count=getattr(args, "device_count", 255),
+                items_only=True,
+            )
+        else:
+            devices = client.list_devices(raw=False)
+        if not requested_device_ids:
+            return devices
         devices_by_id = {
             device["id"].lower(): device
             for device in devices
             if isinstance(device, dict)
             and isinstance(device.get("id"), str)
         }
-        selected_devices = [
+        return [
             devices_by_id.get(device_id.lower(), device_id)
             if isinstance(device_id, str)
             else device_id
             for device_id in requested_device_ids
         ]
-    else:
-        selected_devices = devices
 
-    clear_diagnostics = not getattr(args, "preserve_diagnostics", False)
-    multicast_coverage = None
-    hybrid_meta: dict[str, Any] | None = None
-    if multicast_hybrid:
-        # Clear once before multicast so later unicast clears cannot drop its results.
-        if clear_diagnostics:
-            client.delete_all_diagnostics()
-        multicast_coverage, hybrid_meta = _run_multicast_hybrid(client, args, selected_devices)
-
-    prior_child_rloc_owners = (
-        _load_prior_child_rloc_owners(output_path) if expand_by_rloc else None
-    )
+    selected_devices: list[Any] = []
+    if not multicast_hybrid:
+        selected_devices = load_selected_devices()
 
     checkpoint_path = None
     if output_path:
@@ -991,24 +1108,40 @@ def _dispatch_diagnostics_fetch_all(
             output_file.name
         )
 
-    def _write_checkpoint(results, stage):
-        if checkpoint_path is None:
-            return
+    def prepare_live(results: list[Any]) -> None:
         if raw_arg is not True:
             _apply_role_evidence_normalization(
                 results, include_otbr_reed=True
             )
             _apply_border_router_enrichment(results)
-        _write_checkpoint_best_effort(
-            results,
-            checkpoint_path,
-            "otbr-restapi diagnostics fetch-all",
-            stage,
-            raw=raw_arg is True,
+
+    overlay = _DiagnosticCheckpointOverlay(
+        prepare_live, checkpoint_path, "otbr-restapi diagnostics fetch-all",
+        raw=raw_arg is True, device_ids=requested_device_ids,
+    )
+    clear_diagnostics = not getattr(args, "preserve_diagnostics", False)
+    multicast_coverage = None
+    hybrid_meta: dict[str, Any] | None = None
+    if multicast_hybrid:
+        # Clear once before multicast so later unicast clears cannot drop its results.
+        if clear_diagnostics:
+            client.delete_all_diagnostics()
+
+        def load_after_a1() -> list[Any]:
+            selected_devices[:] = load_selected_devices()
+            return selected_devices
+
+        # Inventory refresh runs after A1 so the first checkpoint is not delayed by it.
+        multicast_coverage, hybrid_meta = _run_multicast_hybrid(
+            client, args, load_after_a1, on_coverage=overlay.seed,
         )
 
+    prior_child_rloc_owners = (
+        _load_prior_child_rloc_owners(output_path) if expand_by_rloc else None
+    )
+
     def _on_checkpoint(results, _idx, _total, device_id, _status):
-        _write_checkpoint(
+        overlay.write(
             results,
             "expansion"
             if isinstance(device_id, str)
@@ -1025,7 +1158,7 @@ def _dispatch_diagnostics_fetch_all(
             and device_id.startswith(RLOC_EXPANSION_PROGRESS_PREFIX)
             else ""
         )
-        _write_checkpoint(results, f"{prefix}pass:{pass_name}")
+        overlay.write(results, f"{prefix}pass:{pass_name}")
 
     progress_fn, rejected_progress_fn = make_batch_progress_fns(
         len(selected_devices), not getattr(args, "no_progress", False),

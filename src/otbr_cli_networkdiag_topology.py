@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import ipaddress
 import os
 import re
@@ -10,7 +11,7 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterable, Literal, Sequence
 
 from td_const import (
     EXTADDR_DEVICE_LABEL_MAP_FILENAME,
@@ -519,6 +520,10 @@ def _refresh_response_histories(
     return changed
 
 
+def _multicast_by_rloc(records: Iterable[dict]) -> dict:
+    return {record.get("rloc16", "Unknown"): record for record in records}
+
+
 def fetch_network_diag_multicast(
     multicast_addr: str,
     extaddr_map: dict | None = None,
@@ -530,6 +535,7 @@ def fetch_network_diag_multicast(
     capture_stage: str = "multicast",
     attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
     snapshot_metadata: dict | None = None,
+    on_attempt: Callable[[list[dict]], None] | None = None,
 ) -> dict:
     """
     Queries network diagnostic data via multicast with retry and merge strategy.
@@ -545,6 +551,7 @@ def fetch_network_diag_multicast(
         thread_network_info: Optional dict with network info (contains OMR prefix)
         router_table_by_router_id: Optional dict mapping router IDs to router info
         checkpoint_filepath: Optional path to checkpoint file for saving intermediate results (default: None)
+        on_attempt: Optional callback receiving consolidated responders before RLOC16 rekeying
 
     Returns:
         Dict keyed by rloc16, with device records as values (same format as
@@ -663,36 +670,23 @@ def fetch_network_diag_multicast(
 
         # Save checkpoint if filepath provided
         if checkpoint_filepath:
-            # Re-key by rloc16
-            checkpoint_result = {}
-            for record in consolidated.values():
-                rloc16 = record.get("rloc16", "Unknown")
-
-                # Store in result, keyed by rloc16
-                checkpoint_result[rloc16] = record
             save_topology_to_json_file(
-                checkpoint_result,
+                _multicast_by_rloc(consolidated.values()),
                 checkpoint_filepath,
                 checkpoint=True,
                 include_otbr_role_evidence=capture_stage == "multicast-network",
                 stage="multicast",
                 snapshot_metadata=snapshot_metadata,
             )
+        if on_attempt is not None:
+            on_attempt(list(consolidated.values()))
 
         # Sleep before next retry (but not after the last retry)
         if attempt_idx < attempts_max - 1:
             r_delay = delay_start
             time.sleep(r_delay)
 
-    # Finalize the consolidated dict
-
-    # Re-key by rloc16
-    result = {}
-    for record in consolidated.values():
-        rloc16 = record.get("rloc16", "Unknown")
-
-        # Store in result, keyed by rloc16
-        result[rloc16] = record
+    result = _multicast_by_rloc(consolidated.values())
 
     logging.info(
         f"Multicast consolidation complete: {len(result)} devices (keyed by rloc16)"
@@ -709,6 +703,7 @@ def fetch_network_diag_topology_multicast_network(
     final_output_path: str | None = None,
     collection_context: dict | None = None,
     attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
+    on_attempt: Callable[[list[dict]], None] | None = None,
 ) -> dict:
     """
     Queries network diagnostic data via multicast to all Thread devices in the mesh (ff03::1).
@@ -735,6 +730,7 @@ def fetch_network_diag_topology_multicast_network(
         collection_context=collection_context,
         capture_stage="multicast-network",
         attempt_levels=attempt_levels,
+        on_attempt=on_attempt,
     )
     if checkpoint_filepath is not None:
         save_topology_to_json_file(
@@ -854,6 +850,7 @@ def _collect_multicast_nodes(
     checkpoint_filepath: str | None,
     final_output_path: str | None,
     collection_context: dict | None,
+    on_attempt: Callable[[list[dict]], None] | None = None,
 ) -> dict:
     metadata = {
         "multicastGroup": group,
@@ -875,6 +872,7 @@ def _collect_multicast_nodes(
         capture_stage="multicast-nodes",
         attempt_levels=MULTICAST_NODES_ATTEMPT_LEVELS,
         snapshot_metadata=metadata,
+        on_attempt=on_attempt,
     )
     if final_output_path is not None:
         save_topology_to_json_file(
@@ -1342,6 +1340,67 @@ def fetch_network_diag_topology_ipv6_addresses(
     return ipv6_addresses
 
 
+class _AggregateCheckpoint:
+    def __init__(
+        self, topology_map: dict, extaddr_to_rloc: dict,
+        path: str | os.PathLike[str] | None, collection_context: dict | None,
+    ) -> None:
+        self.topology_map = topology_map
+        self.extaddr_to_rloc = extaddr_to_rloc
+        self.path = path
+        self.collection_context = collection_context
+        self._fingerprint: bytes | None = None
+        self._addresses = self._known_addresses(topology_map)
+
+    @staticmethod
+    def _known_addresses(topology_map: dict) -> set[str]:
+        return {
+            address for record in topology_map.values()
+            if (address := get_canonical_ext_address(record))
+            and not is_placeholder_ext_address(address)
+        }
+
+    def save(self, stage: str) -> None:
+        self._save(self.topology_map, stage)
+
+    def overlay(self, records: list[dict], stage: str) -> None:
+        if self.path is None:
+            return
+        topology_map = deepcopy(self.topology_map)
+        extaddr_to_rloc = self.extaddr_to_rloc.copy()
+        # Match the final collector's RLOC16 collision policy at every boundary.
+        for record in _multicast_by_rloc(records).values():
+            _upsert_device_record(topology_map, deepcopy(record), extaddr_to_rloc)
+        _refresh_response_histories(topology_map, self.collection_context)
+        self._save(topology_map, stage)
+
+    def _save(self, topology_map: dict, stage: str) -> None:
+        if self.path is None:
+            return
+        fingerprint: bytes | None = None
+
+        def should_write(payload: list[dict]) -> bool:
+            nonlocal fingerprint
+            fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).digest()
+            return fingerprint != self._fingerprint
+
+        if save_topology_to_json_file(
+            topology_map, self.path, checkpoint=True,
+            include_otbr_role_evidence=True, stage=stage,
+            should_write_checkpoint=should_write,
+        ):
+            self._fingerprint = fingerprint
+            addresses = self._known_addresses(topology_map)
+            withdrawn = self._addresses - addresses
+            if withdrawn:
+                log_event(
+                    "checkpoint", source="otbr-cli", command="networkdiag fetch-all",
+                    stage=stage, output=str(self.path), records=len(withdrawn),
+                    disposition="withdrawn",
+                )
+            self._addresses = addresses
+
+
 def fetch_network_diag_topology_multicast(
     extaddr_map: dict,
     thread_network_info: dict | None,
@@ -1353,6 +1412,8 @@ def fetch_network_diag_topology_multicast(
     final_output_path: str | os.PathLike | None = None,
     collection_context: dict | None = None,
     attempt_levels: Sequence[int] = MULTICAST_NETWORK_ATTEMPT_LEVELS,
+    aggregate_checkpoint: _AggregateCheckpoint | None = None,
+    overlay_stage: str = "multicast-network",
 ) -> dict:
     """Fetches, atomically persists, and merges multicast topology data.
 
@@ -1367,6 +1428,10 @@ def fetch_network_diag_topology_multicast(
         final_output_path=final_output_path,
         collection_context=collection_context,
         attempt_levels=attempt_levels,
+        on_attempt=(
+            (lambda records: aggregate_checkpoint.overlay(records, overlay_stage))
+            if aggregate_checkpoint is not None else None
+        ),
     )
 
     if network_topology_map_multicast:
@@ -1384,13 +1449,13 @@ def fetch_network_diag_topology_multicast(
         )
 
         # Checkpoint thread device data to file after multicast collection before starting direct queries.
-        save_topology_to_json_file(
-            network_topology_map,
-            checkpoint_filepath,
-            checkpoint=True,
-            include_otbr_role_evidence=True,
-            stage="multicast",
-        )
+        if aggregate_checkpoint is not None:
+            aggregate_checkpoint.save("multicast")
+        else:
+            save_topology_to_json_file(
+                network_topology_map, checkpoint_filepath, checkpoint=True,
+                include_otbr_role_evidence=True, stage="multicast",
+            )
     else:
         logging.warning("Multicast topology map is empty or None")
 
@@ -2519,6 +2584,9 @@ def fetch_network_diag_topology(
             multicast_network_attempt_levels = MULTICAST_NETWORK_HYBRID_ATTEMPT_LEVELS
 
     # 7. Query multicast networkdiag and merge discovered records
+    aggregate_checkpoint = _AggregateCheckpoint(
+        network_topology_map, extaddr_to_rloc, checkpoint_filepath, collection_context,
+    )
     multicast_network_records = fetch_network_diag_topology_multicast(
         extaddr_map,
         thread_network_info,
@@ -2530,6 +2598,7 @@ def fetch_network_diag_topology(
         final_output_path=multicast_output_path,
         collection_context=collection_context,
         attempt_levels=multicast_network_attempt_levels,
+        aggregate_checkpoint=aggregate_checkpoint,
     )
 
     if multicast_nodes_group is not None:
@@ -2540,9 +2609,11 @@ def fetch_network_diag_topology(
             data_file_path(create_checkpoint_filename(filename), td_data_dir) if td_data_dir is not None else None,
             data_file_path(filename, td_data_dir) if td_data_dir is not None else None,
             collection_context,
+            on_attempt=lambda records: aggregate_checkpoint.overlay(records, "multicast-nodes"),
         )
         for record in responders.values():
             _upsert_device_record(network_topology_map, record, extaddr_to_rloc)
+        aggregate_checkpoint.save("multicast-nodes")
         nodes_summary.update(
             multicast_nodes_ran=True,
             multicast_nodes_group=multicast_nodes_group,
@@ -2566,6 +2637,8 @@ def fetch_network_diag_topology(
                 final_output_path=None,
                 collection_context=collection_context,
                 attempt_levels=MULTICAST_NETWORK_HYBRID_FALLBACK_ATTEMPT_LEVELS,
+                aggregate_checkpoint=aggregate_checkpoint,
+                overlay_stage="multicast-fallback",
             )
             ff03_extaddr_to_rloc = {}
             for rloc16, record in multicast_network_records.items():
@@ -2737,7 +2810,8 @@ def save_topology_to_json_file(
     stage: str | None = None,
     snapshot_metadata: dict | None = None,
     summary_fields: dict | None = None,
-):
+    should_write_checkpoint: Callable[[list[dict]], bool] | None = None,
+) -> bool | None:
     """Converts dict format to list format and saves to JSON."""
     checkpoint_event = checkpoint or (
         filename is not None and Path(filename).name.endswith(".partial.json")
@@ -2756,7 +2830,7 @@ def save_topology_to_json_file(
             command=command, stage=event_stage,
             output=None, records=len(data), disposition="not_requested",
         )
-        return
+        return None
 
     records = data
     network_map = []
@@ -2857,6 +2931,10 @@ def save_topology_to_json_file(
     )
     try:
         if checkpoint:
+            if should_write_checkpoint is not None and not should_write_checkpoint(payload):
+                log_event("checkpoint", source="otbr-cli", command=command, stage=event_stage,
+                          output=str(filename), records=len(payload), disposition="unchanged")
+                return False
             written = save_checkpoint_json(
                 payload, filename,
                 CollectionWriteOutcome.partial(has_usable_data=bool(network_map)),
@@ -2901,6 +2979,7 @@ def save_topology_to_json_file(
             "Saved topology data into %s as JSON:\n%s",
             filename, json.dumps(network_map, indent=4),
         )
+    return written
 
 
 def main_multicast_network(argv: Sequence[str] | None = None) -> int:

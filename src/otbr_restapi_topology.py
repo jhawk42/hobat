@@ -15,6 +15,7 @@ from td_const import (
     OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME,
 )
 from otbr_restapi_diagnostics import (
+    _DiagnosticCheckpointOverlay,
     _apply_border_router_enrichment,
     _apply_mac_enrichment,
     _apply_time_stats_enrichment,
@@ -26,7 +27,6 @@ from otbr_restapi_diagnostics import (
     _run_multicast_hybrid,
     _write_event,
     _write_guard_affected_outcome,
-    _write_checkpoint_best_effort,
     make_batch_progress_fns,
     resolve_child_collection_options,
     resolve_fallback_types,
@@ -215,6 +215,14 @@ def _dispatch_topology(
         checkpoint_path = diagnostic_path.parent / create_checkpoint_filename(
             diagnostic_path.name
         )
+
+        def prepare_live(results: list[Any]) -> None:
+            if raw_arg is not True:
+                _apply_border_router_enrichment(results)
+
+        overlay = _DiagnosticCheckpointOverlay(
+            prepare_live, checkpoint_path, "topology", raw=raw_arg is True,
+        )
         clear_diagnostics = not getattr(args, "preserve_diagnostics", False)
         multicast_coverage = None
         hybrid_meta = None
@@ -223,29 +231,19 @@ def _dispatch_topology(
                 client.delete_all_diagnostics()
             multicast_coverage, hybrid_meta = _run_multicast_hybrid(
                 client, args, selected_devices, command="topology",
+                on_coverage=lambda coverage, stage: overlay.seed(coverage, f"diagnostics.{stage}"),
             )
         prior_child_rloc_owners = _load_prior_child_rloc_owners(diagnostic_path)
 
-        def write_checkpoint(results, stage):
-            if raw_arg is not True:
-                _apply_border_router_enrichment(results)
-            _write_checkpoint_best_effort(
-                results,
-                checkpoint_path,
-                "topology",
-                f"diagnostics.{stage}",
-                raw=raw_arg is True,
-            )
-
         def on_checkpoint(results, _idx, _total, device_id, _status):
             expanded = isinstance(device_id, str) and device_id.startswith(RLOC_EXPANSION_PROGRESS_PREFIX)
-            write_checkpoint(results, "expansion" if expanded else "device")
+            overlay.write(results, "diagnostics.expansion" if expanded else "diagnostics.device")
 
         def on_pass_checkpoint(
             results, _idx, _total, device_id, pass_name
         ):
             expanded = isinstance(device_id, str) and device_id.startswith(RLOC_EXPANSION_PROGRESS_PREFIX)
-            write_checkpoint(results, f"{'expansion.' if expanded else ''}pass:{pass_name}")
+            overlay.write(results, f"diagnostics.{'expansion.' if expanded else ''}pass:{pass_name}")
 
         diagnostic_outcome = client.fetch_all_devices_diagnostics(
             selected_devices,

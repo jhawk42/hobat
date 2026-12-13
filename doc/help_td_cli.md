@@ -1118,6 +1118,9 @@ Collectors atomically write mandatory final snapshots before reporting command
 success. Long-running collectors may also replace a sibling `.partial.json`
 checkpoint as records arrive. Checkpoints are transient progress data used by
 the dashboard and never substitute for the final snapshot.
+During an active job the dashboard uses a checkpoint only when it is newer
+than the final. If REST retains a prior final, a newer checkpoint can still
+appear during a subsequent job until the checkpoint is replaced.
 
 REST topology writes compatibility array snapshots plus
 `td-otbr-restapi-diagnostics-fetch-all.outcome.json` and
@@ -1243,6 +1246,14 @@ existing fast coverage rule. If all `ff33` levels return no parsed responders,
 `ff03::1` retries levels 480 and 460 before continuing, and the saved `ff03`
 snapshot contains results from both passes. Any parsed `ff33` responder skips
 that fallback, even if other nodes did not reply.
+
+The aggregate `td-otbr-cli-networkdiag-fetch-all.partial.json` keeps the
+current topology and adds multicast replies between attempts, before direct
+router or child queries. Checkpoint events use `multicast-network`,
+`multicast-nodes`, or `multicast-fallback` for these writes and `multicast`
+for the aggregate merge milestone. `unchanged` means no file rewrite;
+`withdrawn` reports a previously shown identity displaced by the existing
+RLOC16 merge. The separate multicast snapshots and query sequence are unchanged.
 
 Default fast mode runs `175, 170, 155, 150`. Level 175 requests TLVs
 `0 1 2 8 23` (including IPv6 addresses and EUI64); level 155 requests
