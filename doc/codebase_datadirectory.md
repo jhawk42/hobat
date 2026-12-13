@@ -67,4 +67,22 @@ missing sidecars remain unknown and can still participate. Checkpoints
 (`.partial.json`) and REST completion summaries (`.outcome.json`) are separate
 files and never establish network identity.
 
+## Routine logs
+
+`td-cli.log` and `td-web-server.log` are local diagnostics, not datasets.
+Neither is served over HTTP. Hobat refuses to write them under its web static
+root and never creates a data directory for logging alone. New log files are
+owner-only; existing permissions are not changed. Use local POSIX storage,
+not a network filesystem. Each file rolls at 20 MiB with one `.1` generation;
+each file record is capped at 64 KiB, so the two generations for a destination
+are bounded to about 40 MiB plus two records. Use rename, not `copytruncate`,
+for external rotation. The next record follows rotation or directory replacement.
+
+Hobat system backups exclude these four names, but other `.log` files still
+back up as before. Home Assistant's own `/data` backups include them.
+Restore may remove the routine logs from active data; subsequent records
+open the active file again. Use [raw troubleshooting capture](help_td_cli.md#opt-in-raw-troubleshooting-capture)
+only for explicitly selected runs. Its private transcripts are stored outside
+the data directory, backup inputs, and web root.
+
 See [Codebase Overview](codebase_overview.md) and [Webpage, Web Server, and Data Flow](codebase_webpage_web_server_data_flow.md).

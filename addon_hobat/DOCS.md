@@ -71,6 +71,19 @@ Set the optional `TD_DEBUG_LEVEL` app setting to `DEBUG`, `INFO`, `WARNING`, or
 use Hobat's `INFO` default. Explicit `--debug` or `--verbose` server arguments
 continue to take precedence over this setting.
 
+Routine Python logs are also written to `/data/td-web-server.log` and
+`/data/td-cli.log`, each with one rotated `.1` generation. Set
+`log_to_file: false` and restart to disable file logging for the server and the commands
+it starts; container console output continues unchanged. A separately
+invoked `docker exec` command can set `TD_LOG_TO_FILE=0` in its own environment.
+Home Assistant `/data` backups include these bounded files; Hobat's own system
+backups exclude them.
+
+The [raw capture launcher](../doc/help_td_cli.md#opt-in-raw-troubleshooting-capture)
+can wrap a direct CLI invocation through `docker exec`. It does not wrap
+the add-on's running server. Raw captures may contain credentials; remove
+them from the container after use and share only reviewed, redacted excerpts.
+
 The app's `/data` directory can also be backed up with `td_cli system backups
 create`. Collector-generated network credentials, including `networkKey` and
 `pskc`, are redacted before persistence, and backups may contain

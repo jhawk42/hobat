@@ -3925,6 +3925,7 @@ class OTBRRestApiClient:
                             self._response_body_for_logging(
                                 path, response_body, media_type
                             ),
+                            extra={"td_file_omit": self.log_thread_secrets},
                         )
 
                 if not response_body:
@@ -3980,6 +3981,7 @@ class OTBRRestApiClient:
                                 exc.headers.get("Content-Type")
                             ),
                         ),
+                        extra={"td_file_omit": self.log_thread_secrets},
                     )
                 if not can_retry:
                     if same_endpoint:

@@ -15,6 +15,7 @@ from typing import Any
 import td_scheduler_lock
 from td_health_observation_store import HOBAT_DATABASE_FILENAME
 from td_health_sqlite import SCHEMA_VERSION
+from td_logging import ROUTINE_LOG_NAMES
 from td_scheduler_lock import (
     SCHEDULER_LOCK_FILENAME,
     SCHEDULER_STATE_FILENAME,
@@ -116,6 +117,8 @@ def _copy_data_files(data_dir: Path, destination: Path) -> None:
                     f"Data directory contains unsupported symlink: {relative_dir}"
                 )
         for filename in sorted(filenames):
+            if filename in ROUTINE_LOG_NAMES:
+                continue
             source = root_path / filename
             relative = source.relative_to(data_dir)
             if source.is_symlink():

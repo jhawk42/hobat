@@ -45,18 +45,44 @@ An invalid value exits with status 2 before server startup unless a CLI level
 switch overrides it; `--debug` wins if both switches are given. Child CLI
 processes inherit the environment and resolve their own level.
 
+### Routine logs and troubleshooting capture
+
+The server appends Python logging records to `td-web-server.log` in the
+effective data directory, off the request event loop. The same
+`TD_LOG_TO_FILE=0` opt-out applies to the server and its children; unset or
+`1` enables logging. Other values fail startup with usage status 2 (help
+still works). Console output and child-output relay are unchanged. A normal
+child log can appear in both its `td-cli.log` and the server file through the
+existing relay. Direct child output can appear via that relay too. Other job
+paths do not acquire a new stream relay. If the server queue fills or its
+shutdown flush times out, file records can be dropped and stderr reports it.
+
 DEBUG may include HTTP traffic and `ot-ctl` diagnostics, but Thread Network Key
 and PSKc values are redacted by default, including captured child output. The
 false-by-default `--log-thread-secrets` option is forwarded only to OTBR REST
 data jobs and disables redaction only in REST DEBUG response-body logs. It does
 not affect stdout, saved snapshots, or other child jobs. Opt in only when log
 access and retention are controlled; the option is not exposed through HTTP.
+The routine files omit those REST DEBUG bodies and the corresponding server
+relay records. Access-log query strings and recognized credentials are
+redacted in the file without modifying the console record. The logs are not
+served over HTTP. Plain Docker without a data mount or `TD_DATA_DIR` falls
+back under the static root and stays console-only.
 
 Example:
 
 ```bash
 TD_DEBUG_LEVEL=' debug ' PYTHONPATH=src python3 -m td_webserver --datadir ./data
 ```
+
+For a short, direct server investigation, use
+`python3 src/td_capture.py -- python3 src/td_webserver.py --datadir ./data`.
+The [capture launcher](help_td_cli.md#opt-in-raw-troubleshooting-capture)
+saves raw, potentially sensitive streams, including any existing console
+relay. It does not unwrap child pipes or turn on capture in children. Wrap a
+direct CLI invocation to capture that command's full streams.
+
+### Response caching and dashboard actions
 
 Data files use `Cache-Control`, `Last-Modified`, and ETag revalidation. Static
 HTML, CSS, and JavaScript use `Cache-Control: no-cache`. Progressive

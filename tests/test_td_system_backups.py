@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -16,9 +17,11 @@ import pytest
 
 pytestmark = pytest.mark.usefixtures("archived_health_catalog")
 
+import td_cli
 import td_system_backups
 from td_health_observation_store import HOBAT_DATABASE_FILENAME
 from td_health_sqlite import SQLiteHealthStore
+from td_logging import CLI_LOG_NAME, ROUTINE_LOG_NAMES, routine_file_logging
 from td_system_backups import (
     BACKUP_MANIFEST_FILENAME,
     BackupError,
@@ -42,6 +45,67 @@ def _data_dir(tmp_path):
     (data_dir / "config").mkdir()
     (data_dir / "config" / "policy.json").write_text("{}\n", encoding="utf-8")
     return data_dir
+
+
+def test_backup_excludes_routine_logs_even_when_they_roll_over_during_copy(tmp_path, monkeypatch):
+    data = _data_dir(tmp_path)
+    backup = tmp_path / "backup"
+    (data / "operator.log").write_text("retained")
+    for name in ROUTINE_LOG_NAMES:
+        (data / name).write_text("excluded")
+    with (data / CLI_LOG_NAME).open("wb") as stream:
+        stream.truncate(20 * 1024 * 1024)
+    copy2 = td_system_backups.shutil.copy2
+    rolled = False
+
+    def copy(source, target):
+        nonlocal rolled
+        if source == data / "operator.log":
+            logging.warning("roll over during backup")
+            rolled = True
+        return copy2(source, target)
+
+    monkeypatch.setattr(td_system_backups.shutil, "copy2", copy)
+    with routine_file_logging(data, CLI_LOG_NAME):
+        manifest = create_backup(data, backup)
+    assert rolled and "roll over during backup" in (data / CLI_LOG_NAME).read_text()
+    assert ROUTINE_LOG_NAMES.isdisjoint(manifest["files"])
+    assert all(not (backup / name).exists() for name in ROUTINE_LOG_NAMES)
+    assert (backup / "operator.log").read_text() == "retained"
+
+
+@pytest.mark.parametrize("kind", ["regular", "mount", "rollback"])
+def test_restoring_cli_writes_next_record_to_active_file(tmp_path, monkeypatch, kind):
+    data = _data_dir(tmp_path)
+    backup = tmp_path / "backup"
+    create_backup(data, backup)
+    real_replace = os.replace
+
+    def replace(source, target):
+        if kind == "rollback" and ".restore-" in str(source) and target == data:
+            raise OSError("synthetic restore activation failure")
+        return real_replace(source, target)
+
+    def logged_restore(*args):
+        logging.info("before replacement")
+        return restore_backup(*args)
+
+    if kind == "mount":
+        monkeypatch.setattr(td_system_backups.os.path, "ismount", lambda p: p == data)
+    monkeypatch.setattr(td_system_backups.os, "replace", replace)
+    monkeypatch.setattr(td_cli.td_system_cli, "restore_backup", logged_restore)
+    monkeypatch.setenv("TD_LOG_TO_FILE", "1")
+    result = td_cli.main([
+        "--datadir", str(data), "system", "backups", "restore",
+        "--input", str(backup), "--yes", "--json",
+    ])
+    active = (data / CLI_LOG_NAME).read_text()
+    if kind == "rollback":
+        assert result == 1
+        assert "before replacement" in active and "synthetic restore activation failure" in active
+    else:
+        assert result == 0
+        assert "before replacement" not in active and "complete." in active
 
 
 def test_backup_and_restore_round_trip_complete_data_directory(tmp_path) -> None:

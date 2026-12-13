@@ -15,6 +15,7 @@ from td_const import (
     OTBR_CLI_THREAD_NETWORK_INFO_FILENAME,
 )
 from td_hap_label_suggestions import compare_eve_names, preview_hap_names
+from td_logging import CLI_LOG_NAME
 from util_data import network_scope_path
 
 PAN = "123456789012abcd"
@@ -112,7 +113,10 @@ def test_hap_cli_reports_conflicts_and_protects_history_without_writing(tmp_path
     rows = json.loads(out.stdout)["candidates"]
     assert [r["state"] for r in rows] == ["conflict", "conflict", "ineligible"]
     assert rows[-1]["reason"] == "address-already-mapped"
-    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert before == {
+        p: p.read_bytes() for p in tmp_path.rglob("*")
+        if p.is_file() and p != tmp_path / CLI_LOG_NAME
+    }
 
 
 @pytest.mark.parametrize("failure", ["network", "tampered", "legacy"])
@@ -162,7 +166,10 @@ def test_eve_comparison_never_promotes_matches_to_suggestions(tmp_path):
     assert {match["extAddress"] for match in ambiguous["matches"]} == {A, B}
     assert missing["reason"] == "missing-valid-omr-address"
     assert unmatched["reason"] == "unmatched-omr-address"
-    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert before == {
+        p: p.read_bytes() for p in tmp_path.rglob("*")
+        if p.is_file() and p != tmp_path / CLI_LOG_NAME
+    }
     with pytest.raises(ValueError, match="stale"):
         compare_eve_names(tmp_path, label_map, NETWORK, now=now + 86400)
 

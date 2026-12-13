@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 import pytest
 
 import otbr_restapi_util as client_module
+from td_logging import CLI_LOG_NAME, routine_file_logging
 
 
 class FakeHeaders(dict):
@@ -64,6 +65,29 @@ def make_http_error(
         hdrs=headers,
         fp=io.BytesIO(body),
     )
+
+
+@pytest.mark.parametrize("error", [False, True])
+def test_rest_opt_in_body_remains_console_only(monkeypatch, caplog, tmp_path, error):
+    marker = "OPAQUE_DATASET_SENTINEL"
+    caplog.set_level(logging.DEBUG)
+    client = client_module.OTBRRestApiClient(
+        base_url="http://example.test", log_thread_secrets=True,
+    )
+    with routine_file_logging(tmp_path, CLI_LOG_NAME):
+        if error:
+            response = HTTPError(
+                "http://example.test/node/dataset/active", 400, "Bad Request",
+                FakeHeaders({"Content-Type": "text/plain"}), io.BytesIO(marker.encode()),
+            )
+            with patch.object(client_module, "urlopen", side_effect=response), pytest.raises(client_module.OTBRHTTPError):
+                client._request("/node/dataset/active")
+        else:
+            response = FakeResponse(marker.encode(), "text/plain")
+            monkeypatch.setattr(client_module, "urlopen", lambda *a, **kw: response)
+            assert client._request("/node/dataset/active") == marker
+    assert marker in caplog.text
+    assert marker not in (tmp_path / CLI_LOG_NAME).read_text()
 
 
 def test_get_retries_transient_error_and_recovers(monkeypatch) -> None:

@@ -45,6 +45,45 @@ explicit `--log-thread-secrets` option disables redaction only for OTBR REST
 DEBUG response-body logs; it never changes stdout or saved snapshots. Use it
 only when the process log destination, access, and retention are controlled.
 
+### Routine log file
+
+The CLI also appends Python logging records to `td-cli.log` in the effective
+data directory. Set `TD_LOG_TO_FILE=0` to disable this for the process and its
+children; unset or `1` enables it. Any other value is a usage error during
+normal execution. Help still works. A delegated `--datadir` can select the
+directory if the top-level value is absent; `--output` does not select it.
+
+JSON stdout, banners, direct stderr progress, and profiling output are not
+copied. File records receive extra redaction, and REST response-body records
+from runs with `--log-thread-secrets` are omitted. Logging never creates the
+data directory itself; if the file is unavailable, the command continues and
+stderr reports the problem. See the [data-directory model](codebase_datadirectory.md#routine-logs)
+for retention, permissions, and backup behavior.
+
+### Opt-in raw troubleshooting capture
+
+When routine logs lack the evidence you need, wrap one short invocation:
+
+```bash
+TD_LOG_TO_FILE=0 python3 src/td_capture.py --max-bytes 8388608 -- \
+  python3 src/td_cli.py --datadir ./data health purge --dry-run --json
+```
+
+The launcher announces a private local temporary directory on stderr. It
+forwards stdout and stderr separately, inherits stdin, and preserves the
+command's exit status, including signal exits. `stdout.capture` and
+`stderr.capture` are capped separately (16 MiB per stream by default).
+Truncation or capture failures are reported on stderr without suppressing the
+original output. Pipes may change buffering or TTY-sensitive progress, and
+the two files do not establish cross-stream ordering. File logging and raw
+capture are independent; omit `TD_LOG_TO_FILE=0` to keep both.
+
+**Raw copies can contain credentials, full JSON, and opt-in DEBUG bodies.**
+Use a short troubleshooting window, then delete `stdout.capture`,
+`stderr.capture`, and their announced directory. Share only reviewed,
+redacted excerpts. The same launcher can wrap a
+[direct server run](help_td_webserver.md#routine-logs-and-troubleshooting-capture).
+
 ### Collector observability
 
 Collectors emit escaped `event`, `source`, `command`, and `stage` fields through
@@ -707,7 +746,9 @@ td_cli system backups restore --input BACKUP [--yes | --apply] [--json]
 ```
 
 Create writes a versioned, checksummed copy of the complete effective data
-directory and snapshots `hobat_v1.db` through SQLite's backup API. The output
+directory and snapshots `hobat_v1.db` through SQLite's backup API. Routine
+entry-point logs and their `.1` generations are excluded; other `.log` files
+are still copied. The output
 must not already exist or be inside the active data directory. Restore requires
 confirmation, validates checksums and database integrity, stages the complete
 replacement, and refuses an active database writer. Stop the web server and all

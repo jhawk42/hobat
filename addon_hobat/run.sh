@@ -13,6 +13,11 @@ export TD_THREAD_WATCH_HOST="$(bashio::config 'thread_watch_host')"
 export TD_THREAD_WATCH_PORT="$(bashio::config 'thread_watch_port')"
 export TD_DEVICE_ACTIONS_ENABLED="$(bashio::config 'device_actions_enabled')"
 export TD_DEVICE_RESET_ENABLED="$(bashio::config 'device_reset_enabled')"
+if [[ "$(bashio::config 'log_to_file')" == "false" ]]; then
+    export TD_LOG_TO_FILE=0
+else
+    export TD_LOG_TO_FILE=1
+fi
 export TD_SCHEDULER_ENABLED="$(bashio::config 'scheduler_enabled')"
 if bashio::config.has_value 'scheduler_start_time'; then
     export TD_SCHEDULER_START_TIME="$(bashio::config 'scheduler_start_time')"

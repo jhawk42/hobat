@@ -46,7 +46,11 @@ import thread_watch_cli
 
 import merge_dataset
 import device_label
-from td_logging import configure_logging, log_event, redact_sensitive_text
+from td_logging import (
+    CLI_LOG_NAME, configure_logging, file_logging_enabled, log_event,
+    redact_sensitive_text, routine_file_logging,
+)
+from util_data import parse_datadir_from_argv, resolve_data_dir_with_source
 
 class TDHelpFormatter(argparse.RawDescriptionHelpFormatter):
     """Formatter with a wider help column for long command names."""
@@ -1429,7 +1433,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return exc.code if isinstance(exc.code, int) else 2
 
     configure_logging(args, parser)
+    if not file_logging_enabled(parser):
+        return _run_command(args, extras, parser)
+    data_dir = resolve_data_dir_with_source(
+        args.datadir or parse_datadir_from_argv(extras), create_default=False,
+    ).path
+    with routine_file_logging(data_dir, CLI_LOG_NAME):
+        return _run_command(args, extras, parser)
 
+
+def _run_command(
+    args: argparse.Namespace, extras: list[str], parser: argparse.ArgumentParser,
+) -> int:
     single_record_json_output = (
         args.command == "thread-watch"
     ) or (

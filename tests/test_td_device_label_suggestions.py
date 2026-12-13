@@ -10,6 +10,7 @@ from ha_matter_ws_extractor import extract_nodes_info
 from ha_matter_ws_snapshots import build_device_snapshot
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME, HA_MATTER_WS_DEVICES_FETCH_ALL_FILENAME
 from td_device_label_suggestions import preview_ha_matter_names
+from td_logging import CLI_LOG_NAME
 from util_data import network_scope_path
 
 PAN = "123456789012abcd"
@@ -94,7 +95,10 @@ def test_cli_preview_is_deterministic_and_does_not_modify_inputs(tmp_path):
     assert {r["deviceLabel"] for r in candidates if r["state"] == "conflict"} == {"Hall", "Entry"}
     assert {r["extAddress"] for r in candidates if r["reason"] == "address-already-mapped"} == {C, D}
     assert len({r["id"] for r in candidates}) == len(candidates)
-    assert before == {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    assert before == {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in tmp_path.iterdir() if p.name != CLI_LOG_NAME
+    }
 
 
 @pytest.mark.parametrize("override", [

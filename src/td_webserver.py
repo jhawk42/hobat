@@ -16,7 +16,8 @@ import uuid
 import unicodedata
 from pathlib import Path
 from typing import Sequence
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 
 import aiohttp.web
 
@@ -73,14 +74,19 @@ from td_scheduler import (
 from td_scheduler_lock import SchedulerLockError
 from td_unified_dataset import UnifiedDatasetError, read_generation, read_generation_artifact
 from td_logging import (
+    ROUTINE_LOG_NAMES,
+    SERVER_LOG_NAME,
     configure_logging,
+    file_logging_enabled,
     redact_command_args,
     redact_sensitive_output,
     redact_sensitive_text,
+    routine_file_logging,
 )
 
 from util_subprocess import close_subprocess_pipes, signal_subprocess
 from util_data import (
+    TDDataDirResolution,
     create_checkpoint_filename,
     data_file_path,
     format_data_dir_log_message,
@@ -1050,15 +1056,18 @@ async def run_td_cli(
         )
     if on_stdout is not None:
         on_stdout(stdout)
+    relay_extra = {"td_file_omit": True} if "--log-thread-secrets" in action_args else None
     if stdout:
         logging.info(
             "td_cli stdout: %s",
             redact_sensitive_output(stdout.decode(errors="replace")),
+            extra=relay_extra,
         )
     if stderr:
         logging.warning(
             "td_cli stderr: %s",
             redact_sensitive_output(stderr.decode(errors="replace")),
+            extra=relay_extra,
         )
     return process.returncode  # type: ignore[return-value]
 
@@ -3398,11 +3407,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@aiohttp.web.middleware
+async def _hide_routine_logs(
+    request: aiohttp.web.Request,
+    handler: Callable[[aiohttp.web.Request], Awaitable[aiohttp.web.StreamResponse]],
+) -> aiohttp.web.StreamResponse:
+    if isinstance(request.match_info.route.resource, aiohttp.web.StaticResource):
+        filename = request.match_info.get("filename")
+        if filename and Path(filename).name in ROUTINE_LOG_NAMES:
+            raise aiohttp.web.HTTPNotFound()
+    return await handler(request)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     global TD_ACTION_COST_FACTOR
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(args, parser)
+    log_to_file = file_logging_enabled(parser)
     cache_max_age_s, cache_max_age_source = _resolve_file_cache_max_age(args, parser)
     device_actions_enabled, device_reset_enabled = _resolve_device_action_enablement(
         args, parser
@@ -3410,10 +3432,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     TD_ACTION_COST_FACTOR = _resolve_action_cost_factor(parser)
     _set_default_file_cache_max_age(cache_max_age_s)
 
-    static_root = Path(__file__).resolve().parent
     td_data_dir_resolution = resolve_data_dir_with_source(
         data_dir=args.datadir)
-    td_data_dir = td_data_dir_resolution.path
     try:
         scheduler_settings = SchedulerSettings.from_env(
             _parse_optional_env_bool(TD_SCHEDULER_ENABLED_ENV_NAME, parser) is True,
@@ -3422,6 +3442,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    with (
+        routine_file_logging(td_data_dir_resolution.path, SERVER_LOG_NAME, queued=True)
+        if log_to_file else nullcontext()
+    ):
+        return _run_server(
+            args, td_data_dir_resolution, scheduler_settings, cache_max_age_source,
+            cache_max_age_s, device_actions_enabled, device_reset_enabled,
+        )
+
+
+def _run_server(
+    args: argparse.Namespace,
+    td_data_dir_resolution: TDDataDirResolution,
+    scheduler_settings: SchedulerSettings,
+    cache_max_age_source: str,
+    cache_max_age_s: int,
+    device_actions_enabled: bool,
+    device_reset_enabled: bool,
+) -> int:
+    static_root = Path(__file__).resolve().parent
+    td_data_dir = td_data_dir_resolution.path
     logging.info(format_data_dir_log_message(td_data_dir_resolution))
     logging.info(
         "Data file cache max-age default: %s s (source: %s)",
@@ -3430,7 +3471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     logging.info("Data action timeout factor: %s", TD_ACTION_COST_FACTOR)
 
-    app = aiohttp.web.Application()
+    app = aiohttp.web.Application(middlewares=[_hide_routine_logs])
     app[TD_DATA_DIR_APP_KEY] = td_data_dir
     app[TD_CATALOG_APP_KEY] = load_dataset_catalog()
     app[TD_SOURCE_CAPABILITIES_APP_KEY] = SourceCapabilityService()

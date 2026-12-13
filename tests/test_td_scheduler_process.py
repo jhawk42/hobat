@@ -13,6 +13,26 @@ _DATA_DIR = Path("resolved-data")
 _DATASET_ARGS = ["otbr-restapi", "--raw", "node", "dataset", "active", "get"]
 
 
+def test_real_scheduler_child_inherits_file_log_opt_out(monkeypatch, tmp_path):
+    source = Path(scheduler_process.__file__).parent
+    monkeypatch.setenv("TD_LOG_TO_FILE", "0")
+    monkeypatch.setenv("PYTHONPATH", str(source))
+    monkeypatch.setattr(scheduler_process, "__file__", str(tmp_path / "td_scheduler_process.py"))
+    (tmp_path / "td_cli.py").write_text(
+        f"import sys, runpy\nmodule = runpy.run_path({str(source / 'td_cli.py')!r})\n"
+        "main = module['main']\n"
+        "main.__globals__['dispatch'] = lambda *a: 0\n"
+        "raise SystemExit(main(sys.argv[1:]))\n"
+    )
+    result = asyncio.run(run_scheduler_cli(
+        ("thread-watch", "devices"), tmp_path, timeout_s=10, run_cmd="log-opt-out",
+        on_line=None, on_process_started=None, on_process_ended=None,
+    ))
+    assert result.returncode == 0
+    assert "complete." in result.stderr
+    assert not (tmp_path / "td-cli.log").exists()
+
+
 def _run(*, args=("health", "purge", "--apply", "--json"), timeout_s=5, **callbacks):
     return run_scheduler_cli(
         args, _DATA_DIR, timeout_s=timeout_s, run_cmd="job-1:cmd-2",

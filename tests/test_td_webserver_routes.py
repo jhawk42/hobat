@@ -12,11 +12,136 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import td_webserver
+import td_logging
 import thread_watch_cli
+import util_data
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from td_const import THREAD_WATCH_DEVICES_FILENAME
 from util_data import network_scope_path
 from webserver_test_support import cleanup_webserver_state
+
+
+@pytest.mark.parametrize(("option", "expected"), [("true", "1"), ("false", "0")])
+def test_addon_exports_file_log_option_to_server_and_child(tmp_path, option, expected):
+    launcher = Path(td_webserver.__file__).parent.parent / "addon_hobat" / "run.sh"
+    (tmp_path / "record_env.py").write_text("""
+import os, subprocess, sys
+print(os.environ['TD_LOG_TO_FILE'], flush=True)
+subprocess.run([sys.executable, '-c',
+                'import os; print(os.environ["TD_LOG_TO_FILE"])'], check=True)
+""")
+    bashio = """
+bashio::config() {
+    if [[ "$1" == log_to_file ]]; then printf '%s' "$LOG_TO_FILE_TEST"; fi
+}
+bashio::config.has_value() { return 1; }
+source "$1"
+"""
+    output = subprocess.run(
+        ["bash", "-c", bashio, "bash", str(launcher)],
+        env={**os.environ, "APP_DIR": str(tmp_path), "SCRIPT_NAME": "record_env.py",
+             "LOG_TO_FILE_TEST": option},
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    assert output.stdout == f"{expected}\n{expected}\n"
+
+
+def test_unmounted_docker_default_keeps_file_logging_out_of_static_root(
+    monkeypatch, tmp_path, caplog, capsys,
+):
+    app_src = tmp_path / "src"
+    app_src.mkdir()
+    monkeypatch.chdir(app_src)
+    monkeypatch.setattr(td_logging, "__file__", str(app_src / "td_logging.py"))
+    monkeypatch.setattr(td_webserver, "__file__", str(app_src / "td_webserver.py"))
+    monkeypatch.setattr(util_data, "TD_DATA_DIR_DOCKER_DEFAULT", str(tmp_path / "unmounted"))
+    monkeypatch.setenv("TD_LOG_TO_FILE", "1")
+    monkeypatch.delenv("TD_DATA_DIR", raising=False)
+    monkeypatch.setattr(td_webserver.aiohttp.web, "run_app", lambda *a, **kw: None)
+    assert td_webserver.main(["--port", "0"]) == 0
+    assert "Starting tdash webserver dashboard" in caplog.text
+    assert capsys.readouterr().err.count("refusing to write under the web static root") == 1
+    assert list((app_src / "data").iterdir()) == []
+
+
+def test_static_mount_does_not_serve_routine_logs(monkeypatch, tmp_path):
+    static_root = tmp_path / "static"
+    (static_root / "nested").mkdir(parents=True)
+    (static_root / "nested" / "asset.txt").write_text("allowed")
+    for name in td_logging.ROUTINE_LOG_NAMES:
+        (static_root / "nested" / name).write_text("private")
+    monkeypatch.setattr(td_webserver, "__file__", str(static_root / "td_webserver.py"))
+    monkeypatch.setenv("TD_LOG_TO_FILE", "0")
+    with patch.object(td_webserver.aiohttp.web, "run_app") as run_app:
+        assert td_webserver.main(["--datadir", str(tmp_path), "--port", "0"]) == 0
+    async def fetch():
+        async with TestClient(TestServer(run_app.call_args.args[0])) as client:
+            for name in sorted(td_logging.ROUTINE_LOG_NAMES):
+                async with client.get(f"/nested/{name}") as response:
+                    assert response.status == 404
+            async with client.get("/nested/asset.txt") as response:
+                assert response.status == 200 and await response.text() == "allowed"
+    asyncio.run(fetch())
+
+
+@pytest.mark.parametrize("secret_mode", [False, True])
+def test_real_cli_relay_and_device_action_have_distinct_file_output(
+    monkeypatch, tmp_path, caplog, secret_mode,
+):
+    source = Path(td_webserver.__file__).parent
+    fake_source = tmp_path / "src"
+    fake_source.mkdir()
+    data = tmp_path / "data"
+    data.mkdir()
+    (fake_source / "td_cli.py").write_text("""
+import logging, sys
+from argparse import ArgumentParser, Namespace
+from pathlib import Path
+from td_logging import CLI_LOG_NAME, configure_logging, routine_file_logging
+configure_logging(Namespace(), ArgumentParser())
+with routine_file_logging(Path(sys.argv[2]), CLI_LOG_NAME):
+    if 'device-action' in sys.argv:
+        print('device-action output')
+    elif '--log-thread-secrets' in sys.argv:
+        logging.warning('OPAQUE_MARKER', extra={'td_file_omit': True})
+        print('OPAQUE_MARKER')
+    else:
+        logging.warning('child log marker')
+        print('child JSON stdout')
+        print('child direct stderr', file=sys.stderr)
+""")
+    monkeypatch.setenv("PYTHONPATH", str(source))
+    monkeypatch.delenv("TD_LOG_TO_FILE", raising=False)
+    monkeypatch.setattr(td_webserver, "__file__", str(fake_source / "td_webserver.py"))
+    args = ["--log-thread-secrets"] if secret_mode else ["normal"]
+
+    async def jobs():
+        assert await td_webserver.run_td_cli(args, data, timeout_s=5) == 0
+        rc, stdout, stderr, _ = await td_webserver.run_device_action_cli(
+            ["device-action"], data, timeout_s=5,
+        )
+        assert (rc, stdout, stderr) == (0, b"device-action output\n", b"")
+
+    monkeypatch.setattr(td_webserver.aiohttp.web, "run_app", lambda *a, **kw: asyncio.run(jobs()))
+    caplog.set_level("INFO")
+    assert td_webserver.main(["--datadir", str(data), "--port", "0"]) == 0
+    parent = (data / "td-web-server.log").read_text()
+    child_path = data / "td-cli.log"
+    assert "Starting tdash webserver dashboard" in parent
+    assert "device-action output" not in parent
+    if secret_mode:
+        assert "td_cli stdout: OPAQUE_MARKER" in caplog.text
+        assert "td_cli stderr:" in caplog.text
+        assert "OPAQUE_MARKER" not in parent
+        assert not child_path.exists()
+    else:
+        child = child_path.read_text()
+        assert "child log marker" in child
+        assert "child JSON stdout" not in child and "child direct stderr" not in child
+        assert "td_cli stdout: child JSON stdout" in parent
+        assert "td_cli stderr:" in parent and "child direct stderr" in parent
+        assert parent.count("child log marker") == 1
 
 
 class WebServerStartupTests(unittest.TestCase):
@@ -137,6 +262,12 @@ class WebServerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(app))
         self.addAsyncCleanup(self.client.close)
         await self.client.start_server()
+
+    async def test_data_route_does_not_serve_routine_logs(self) -> None:
+        for name in sorted(td_logging.ROUTINE_LOG_NAMES):
+            (self.data_dir / name).write_text("private")
+            response = await self.client.get(f"/api/data/{name}")
+            self.assertEqual(response.status, 404)
 
     async def test_root_redirects_to_dashboard(self) -> None:
         response = await self.client.get("/", allow_redirects=False)

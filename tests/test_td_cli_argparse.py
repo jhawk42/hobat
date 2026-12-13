@@ -8,9 +8,10 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -1279,6 +1280,71 @@ class TestDispatchOtherCommands(unittest.TestCase):
 
 
 class TestMain(unittest.TestCase):
+    def test_file_log_destination_and_cleanup_across_invocations(self):
+        with tempfile.TemporaryDirectory() as base:
+            first, second, fallback = (Path(base) / name for name in ("first", "second", "env"))
+            for path in (first, second, fallback):
+                path.mkdir()
+            root = logging.getLogger()
+            handlers = list(root.handlers)
+
+            def run(*_):
+                logging.basicConfig()
+                td_cli.thread_watch_cli.configure_logging(
+                    td_cli.argparse.Namespace(debug=False), td_cli.build_parser(),
+                )
+                self.assertEqual(len(root.handlers), len(handlers) + 1)
+                logging.warning("command log")
+                print('{"json":true}')
+                print("direct progress", file=sys.stderr)
+                return 0
+
+            with patch.dict(os.environ, {"TD_LOG_TO_FILE": "1", "TD_DATA_DIR": str(fallback)}):
+                for target, argv in (
+                    (first, ["thread-watch", "devices", "fetch-all", "--datadir", str(first)]),
+                    (second, ["--datadir", str(second), "thread-watch", "devices", "fetch-all",
+                              "--datadir", str(first)]),
+                    (fallback, ["thread-watch", "devices"]),
+                ):
+                    out, err = io.StringIO(), io.StringIO()
+                    with patch.object(td_cli, "dispatch", side_effect=run), redirect_stdout(out), redirect_stderr(err):
+                        self.assertEqual(td_cli.main(argv), 0)
+                    self.assertEqual(out.getvalue(), '{"json":true}\n')
+                    self.assertEqual(err.getvalue(), "direct progress\n")
+                    self.assertEqual(root.handlers, handlers)
+                    text = (target / "td-cli.log").read_text()
+                    self.assertEqual(text.count("command log"), 1)
+                    self.assertNotIn("direct progress", text)
+                    self.assertNotIn('{"json":true}', text)
+
+                for error in (SystemExit(0), KeyboardInterrupt()):
+                    with patch.object(td_cli, "dispatch", side_effect=error), redirect_stderr(io.StringIO()):
+                        if isinstance(error, SystemExit):
+                            with self.assertRaises(SystemExit):
+                                td_cli.main(["thread-watch", "devices"])
+                        else:
+                            self.assertEqual(td_cli.main(["thread-watch", "devices"]), 130)
+                    self.assertEqual(root.handlers, handlers)
+
+    def test_file_log_help_opt_out_and_missing_directory(self):
+        with tempfile.TemporaryDirectory() as base:
+            missing = Path(base) / "missing"
+            with patch.object(td_cli, "dispatch", return_value=7):
+                results = []
+                for flag in ("0", "1"):
+                    out, err = io.StringIO(), io.StringIO()
+                    with patch.dict(os.environ, {"TD_LOG_TO_FILE": flag}), redirect_stdout(out), redirect_stderr(err):
+                        results.append((td_cli.main(["--datadir", str(missing), "thread-watch", "devices"]), out.getvalue()))
+                    self.assertEqual("record not written" in err.getvalue(), flag == "1")
+                self.assertEqual(results, [(7, ""), (7, "")])
+                self.assertFalse(missing.exists())
+            with patch.dict(os.environ, {"TD_LOG_TO_FILE": "invalid"}), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(td_cli.main(["--datadir", base, "--help"]), 0)
+                with self.assertRaises(SystemExit) as caught:
+                    td_cli.main(["--datadir", base, "thread-watch", "devices"])
+                self.assertEqual(caught.exception.code, 2)
+            self.assertFalse((Path(base) / "td-cli.log").exists())
+
     def test_main_no_argv_prints_help_and_returns_zero(self):
         with patch.object(td_cli, "build_parser") as mock_build:
             parser = td_cli.build_parser()
