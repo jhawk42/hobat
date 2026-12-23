@@ -56,7 +56,7 @@ class TDCLIDataDirForwardingTests(unittest.TestCase):
             [
                 "--datadir",
                 "/tmp/td-data",
-                "merge-extaddr",
+                "device-label",
                 "--update-extaddr",
                 "4e866ce96501b9ed",
                 "--device-label",
@@ -89,7 +89,7 @@ class TDCLIDataDirForwardingTests(unittest.TestCase):
                     [
                         "--datadir",
                         temp_dir,
-                        "merge-extaddr",
+                        "device-label",
                         "--update-extaddr",
                         "4E866CE96501B9ED",
                         "--device-label",
@@ -106,7 +106,7 @@ class TDCLIDataDirForwardingTests(unittest.TestCase):
                     [
                         "--datadir",
                         temp_dir,
-                        "merge-extaddr",
+                        "device-label",
                         "--read-extaddr",
                         "4e866ce96501b9ed",
                     ]

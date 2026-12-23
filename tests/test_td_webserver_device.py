@@ -78,7 +78,7 @@ class DeviceApiTests(unittest.IsolatedAsyncioTestCase):
         (self.data_dir / OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME).write_text(json.dumps([
             {"extAddress": "3333333333333333", "eui": "bbbbbbbbbbbbbbbb"},
         ]))
-        automatic = maintain(self.data_dir, network="extpan:1234567890abcdef", auto_apply=True, summary=True)
+        automatic = maintain(self.data_dir, network="extpan:1234567890abcdef", apply=True, summary=True)
         self.assertEqual(automatic["commitState"], "committed")
         status, result = await self._save(historical, {**request, "confirmation": token})
         self.assertEqual((status, result["reason"]), (409, "stale-confirmation"))

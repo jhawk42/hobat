@@ -314,10 +314,11 @@ print(os.environ["TD_DEVICE_RESET_ENABLED"])
 print(os.environ["TD_THREAD_WATCH_HOST"])
 print(os.environ["TD_THREAD_WATCH_PORT"])
 print(os.environ.get("TD_THREAD_WATCH_URI", "__UNSET__"))
+print(os.environ.get("TD_SCHEDULER_DEVICE_LABEL_MODE", "__UNSET__"))
 """
         bash_stub = """
 bashio::config.has_value() {
-    [[ "$1" == TD_DEBUG_LEVEL && "${CONFIGURED:-0}" == 1 ]]
+    [[ "$1" =~ ^(TD_DEBUG_LEVEL|scheduler_device_label_mode)$ && "${CONFIGURED:-0}" == 1 ]]
 }
 bashio::config() {
     case "$1" in
@@ -329,6 +330,7 @@ bashio::config() {
         thread_watch_host) printf 'watch.example' ;;
         thread_watch_port) printf '9191' ;;
         device_actions_enabled|device_reset_enabled) printf 'true' ;;
+        scheduler_device_label_mode) printf 'report' ;;
     esac
 }
 APP_DIR="$1"
@@ -344,6 +346,7 @@ source "$2"
                 with self.subTest(value=value):
                     environment = os.environ.copy()
                     environment.pop("TD_DEBUG_LEVEL", None)
+                    environment.pop("TD_SCHEDULER_DEVICE_LABEL_MODE", None)
                     for suffix in ("HOST", "PORT", "URI"):
                         environment.pop(f"TD_THREAD_WATCH_{suffix}", None)
                     environment["CONFIGURED"] = "0" if value is None else "1"
@@ -367,7 +370,8 @@ source "$2"
                     output = completed.stdout.splitlines()
                     self.assertEqual(output[0], value or "__UNSET__")
                     self.assertEqual(
-                        output[1:], ["true", "true", "watch.example", "9191", "__UNSET__"]
+                        output[1:], ["true", "true", "watch.example", "9191", "__UNSET__",
+                                     "__UNSET__" if value is None else "report"]
                     )
 
 

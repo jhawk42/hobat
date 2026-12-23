@@ -140,8 +140,9 @@ from device_label import (
     validate_device_label_comment,
 )
 from td_device_label_maintenance import (
-    SAVE_LABEL_LIMIT, SAVE_LABEL_RESULT_LIMIT, _json as _label_json, validate_save_request,
+    SAVE_LABEL_LIMIT, SAVE_LABEL_RESULT_LIMIT, validate_save_request,
 )
+from td_device_label_sources import strict_json as _label_json
 
 TD_WEB_HOST_ADDR = ""
 TD_WEB_HOST_PORT = 9165
@@ -204,9 +205,10 @@ class FileAction:
 def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
     actions = {
         # System
-        # Fetches extaddr to device_label mapping file.
+        # Updates the device label map from cached files.
         EXTADDR_DEVICE_LABEL_MAP_FILENAME: FileAction(
-            max_age_s=default_max_age_s, action=["merge-extaddr","--merge-mdns-br"], action_cost_s=2,
+            max_age_s=default_max_age_s, action=["device-label", "--maintain", "--apply", "--json", "--summary"],
+            action_cost_s=2,
             supports_checkpoint=True,
         ),
 
@@ -842,7 +844,7 @@ _JOB_LIST_LIMIT = 500
 _NIGHTLY_REFRESH_CONFLICT = "Nightly collection is active or began while this refresh was queued. Retry manually after the nightly run."
 _NIGHTLY_LOCKS = (
     "ha-matter-ws", "health", "mdns", "merge-dataset", "otbr-cli",
-    "otbr-restapi", "process-eve", "unify-dataset",
+    "otbr-restapi", "process-eve", "thread-watch", "unify-dataset",
 )
 
 
@@ -1535,6 +1537,10 @@ async def handle_data_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
     only_if_cached = bool(cc.get("only-if-cached", False))
 
     file_action, file_path = _resolve_and_validate(filename, data_dir)
+    scheduler = request.app.get(TD_SCHEDULER_APP_KEY)
+    is_label_map = filename.lower() == EXTADDR_DEVICE_LABEL_MAP_FILENAME
+    if is_label_map and scheduler is not None and scheduler.settings.device_label_mode != "apply":
+        file_action = dataclasses.replace(file_action, action="STATIC")
     thread_watch = _inspect_thread_watch_cache(file_path)
     verified_pair = thread_watch.pair if thread_watch else None
     request_max_age_s = None
@@ -1549,7 +1555,6 @@ async def handle_data_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
     logging.debug(">>>>>>>>>")
     logging.debug("Request for %s (no_cache=%s); file action: %s; file path: %s",
                   filename, no_cache, file_action, file_path)
-    scheduler = request.app.get(TD_SCHEDULER_APP_KEY)
     explicit_refresh = not only_if_cached and (no_cache or request_max_age_s == 0)
     _reject_invalid_thread_watch_cache(
         request, thread_watch, only_if_cached=only_if_cached
@@ -1581,12 +1586,22 @@ async def handle_data_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
             and action_args[0] == "otbr-restapi"
         ):
             action_args.insert(1, "--log-thread-secrets")
+        if is_label_map and scheduler is not None:
+            action_args += ["--max-evidence-age", str(scheduler.settings.device_label_max_age)]
         if file_action.force_async or file_action.action_cost_s > _LONG_COST_THRESHOLD_S:
             return await _dispatch_long_cost(filename, action_args, data_dir, file_action, scheduler)
-        admitted = await _dispatch_short_cost(
-            filename, action_args, data_dir, file_action, no_cache,
-            request_max_age_s=request_max_age_s, scheduler=scheduler,
-        )
+        try:
+            admitted = await _dispatch_short_cost(
+                filename, action_args, data_dir, file_action, no_cache,
+                request_max_age_s=request_max_age_s, scheduler=scheduler,
+            )
+        except (aiohttp.web.HTTPBadGateway, TimeoutError, OSError) as exc:
+            if not is_label_map or explicit_refresh or not file_path.is_file():
+                raise
+            logging.warning("Device label update failed; serving the saved map: %s", exc)
+            admitted = True
+        if is_label_map and admitted and not file_path.is_file():
+            raise aiohttp.web.HTTPNotFound(reason=f"No device labels available: {filename}")
         verified_pair = None
         if not admitted:
             if explicit_refresh:
@@ -1658,7 +1673,7 @@ def _start_workflow(
                 slot=slot, quick=quick, runner=runner, progress=progress,
                 locks=[_get_source_lock(key) for key in (("health",) if maintenance else _NIGHTLY_LOCKS)],
                 clock=scheduler.clock, maintenance_repack=maintenance_repack,
-                label_lock=(_get_source_lock("merge-extaddr")
+                label_lock=(_get_source_lock("device-label")
                             if not maintenance and scheduler.settings.device_label_mode == "apply" else None),
             )
             terminal = JOB_STATUS_DONE if job.result.get("status") == "done" else JOB_STATUS_ERROR
@@ -1872,7 +1887,7 @@ async def handle_device_patch_api(request: aiohttp.web.Request) -> aiohttp.web.R
             text=json.dumps({"error": "Device label not saved: the selected record has an invalid EUI."}),
         ) from exc
 
-    async with _get_source_lock("merge-extaddr"):
+    async with _get_source_lock("device-label"):
         action_args = [
             "device-label",
             "--update-extaddr",
@@ -1938,7 +1953,7 @@ async def handle_device_label_save_api(request: aiohttp.web.Request) -> aiohttp.
     def failed(message, status, state="commit-unknown"):
         return _device_json_response({"error": message, "commitState": state}, status=status)
 
-    lock = _get_source_lock("merge-extaddr")
+    lock = _get_source_lock("device-label")
     try:
         async with asyncio.timeout(5):
             await lock.acquire()

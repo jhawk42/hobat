@@ -4,7 +4,7 @@ import logging
 from typing import Callable, Sequence
 
 import util_network
-from td_const import EVE_TOPOLOGY_FILENAME
+from td_const import EVE_NATIVE_LAYOUT_FILENAME, EVE_TOPOLOGY_FILENAME
 from td_json_key_normalizer import convert_keys_to_camel_case
 from td_logging import log_event
 from util_convert import b64_to_extended_address
@@ -19,7 +19,6 @@ from util_data import (
     save_json_atomic,
 )
 
-EVE_NATIVE_LAYOUT_FILENAME = "Eve Thread Network Layout.evethreadlayout"
 
 def load_and_parse_eve_file(
     path,

@@ -45,8 +45,41 @@ no catch-up or automatic retry.
 Automatic collection is full, followed by health processing and gated purge;
 second-Sunday repack runs only after a successful nightly purge. Stop the
 add-on before restoring its data directory. Retain/export complete INFO logs
-for at least five selected run dates. See the [migration checklist](../README.md#replace-nightly-cron-with-the-optional-scheduler)
-before enabling the timer.
+for at least five selected run dates. See the
+[scheduler guide](../README.md#nightly-optional-scheduler) before enabling the
+timer.
+
+## Device labels
+
+Hobat can add new devices, name them, and keep each label with its device when
+the address changes. It uses files it has already cached. It never changes a
+name you wrote. Set the optional `scheduler_device_label_mode` in the
+Configuration tab, then restart the add-on:
+
+| Value | What happens |
+|---|---|
+| `apply` (default) | Nightly runs, and dashboard loads that find a missing or stale label map, save changes. |
+| `report` | Nightly runs only show what would change, in **System > Jobs**. |
+| `off` | Labels change only when you edit them. |
+
+This setting also controls dashboard loads when the scheduler is disabled. The
+add-on exports it as `TD_SCHEDULER_DEVICE_LABEL_MODE`.
+
+**Upgrading:** if the scheduler is enabled and this option is not set, nightly
+runs now save label changes. Set `report` or `off` before the next run to
+prevent that.
+
+Unless the mode is `off`, nightly runs also collect Thread Watch for its device
+names. If Thread Watch is not running, that step is skipped and the run does not
+fail.
+
+Hobat keeps dated backups of the label map in `/data`. See
+[Device Labels](../README.md#device-labels) for how names are chosen and how to
+edit them.
+
+Before using `td_cli health process-dataset --init-roster-from-label-map`,
+review the label map. That command enrolls every row as an expected device, and
+automatic rows make the map larger.
 
 ## Web Interface
 

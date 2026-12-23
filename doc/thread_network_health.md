@@ -732,6 +732,10 @@ PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
   --dataset otbr_cli_unified --init-roster-from-label-map
 ```
 
+This enrolls every row in the map. Review the map first, because
+[automatic label updates](help_td_cli.md#device-label) add rows for devices they
+find. Label updates themselves never enroll or retire a device.
+
 For an existing roster, preview retirement of addresses the operator map
 lists under `previousExtAddresses`:
 

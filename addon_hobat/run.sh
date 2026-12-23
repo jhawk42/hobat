@@ -25,6 +25,9 @@ fi
 if bashio::config.has_value 'scheduler_keep_days'; then
     export TD_SCHEDULER_KEEP_DAYS="$(bashio::config 'scheduler_keep_days')"
 fi
+if bashio::config.has_value 'scheduler_device_label_mode'; then
+    export TD_SCHEDULER_DEVICE_LABEL_MODE="$(bashio::config 'scheduler_device_label_mode')"
+fi
 if bashio::config.has_value 'ext_pan_id'; then
     export TD_EXT_PAN_ID="$(bashio::config 'ext_pan_id')"
 fi

@@ -45,7 +45,7 @@ def test_settings_defaults_and_environment_overrides():
     defaults = SchedulerSettings.from_env(False, {})
     assert defaults == SchedulerSettings()
     assert (defaults.start_time, defaults.device_label_mode, defaults.device_label_max_age) == (
-        time(4, 25), "off", 86400,
+        time(4, 25), "apply", 86400,
     )
     configured = SchedulerSettings.from_env(False, {
         "TD_SCHEDULER_START_TIME": "12:30",

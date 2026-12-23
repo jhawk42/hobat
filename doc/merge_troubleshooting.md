@@ -104,23 +104,39 @@ REST source. Field-name authority and value-source precedence are separate.
 
 ## Missing Labels
 
-The static label map is an optional reference. Validate its shape and address
-spelling:
+The label map is optional. First let Hobat fill in missing labels from cached
+files. Preview the changes, then save them:
 
 ```bash
-jq empty data/td-static-extaddr-device-label.json
-
-PYTHONPATH=src python3 -m td_cli --datadir ./data merge-extaddr \
-  --read-extaddr eeeaffeaffeaffe1
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain --apply
 ```
 
-Add or update one label:
+The output lists sources it could not use. A device with no usable name is
+called `found-<extAddress>`.
+
+To check one device or give it your own name:
 
 ```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data merge-extaddr \
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
+  --read-extaddr eeeaffeaffeaffe1
+
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
   --update-extaddr eeeaffeaffeaffe1 \
   --device-label "Office Sensor"
 ```
+
+Then run `merge-dataset` again. It fills only missing labels and keeps labels
+that a source already supplied.
+
+If `--maintain` reports an invalid map, check that the file is valid JSON:
+
+```bash
+jq empty data/td-static-extaddr-device-label.json
+```
+
+See the [`device-label` reference](help_td_cli.md#device-label) for sources,
+exit codes, and backups.
 
 ## Compare Merge and Pass-Through
 

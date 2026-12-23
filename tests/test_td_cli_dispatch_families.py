@@ -81,7 +81,7 @@ def test_mdns_without_scope_prints_help_without_browsing(capsys):
             ["--input", "source.json"],
         ),
         (
-            ["merge-extaddr", "--input", "topology.json"],
+            ["device-label", "--input", "topology.json"],
             "device_label",
             ["--input", "topology.json"],
         ),

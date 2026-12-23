@@ -19,9 +19,9 @@ from typing import Protocol
 from td_collection_outcomes import STATUSES
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME, OTBR_RESTAPI_DATASET_ACTIVE_FILENAME, TD_DATA_DIR_ARG
 from td_device_label_maintenance import (
-    LOCK_ACQUIRED, _ACTIONS as _LABEL_ACTIONS, _EVIDENCE_FILES as _LABEL_FILES, _json as _label_json,
+    LOCK_ACQUIRED, ACTIONS as _LABEL_ACTIONS, MUTATIONS as _LABEL_MUTATIONS,
 )
-from td_device_label_sync import _digest
+from td_device_label_sources import SOURCE_FILES as _LABEL_FILES, digest, strict_json as _label_json
 from td_logging import format_event, redact_command_args, redact_sensitive_text
 from td_network_identity import canonical_ext_pan_id
 from td_scheduler import SchedulerSettings, is_second_sunday
@@ -62,6 +62,8 @@ class _Step:
     stage: str
     args: tuple[str, ...] = ()
     quick_skip: bool = False
+    # An absent optional source is skipped without failing the run.
+    optional: bool = False
 
     def identity(self) -> dict:
         return dict(step_id=self.id, source=self.source, command=self.command, stage=self.stage)
@@ -73,9 +75,9 @@ def _collect(source: str, *args: str, quick_skip: bool = False) -> _Step:
                  "collection", (source, *args), quick_skip)
 
 
-def _probe(source: str) -> _Step:
+def _probe(source: str, *, optional: bool = False) -> _Step:
     return _Step(f"{source}:probe", source, "source-probe", "probe",
-                 ("source-probe", "--source", source, "--json"))
+                 ("source-probe", "--source", source, "--json"), optional=optional)
 
 
 _REST_ACTIVE = _Step("otbr-restapi:active-dataset", "otbr-restapi", "node dataset active get",
@@ -122,6 +124,13 @@ _COLLECTION = (
 )
 
 
+# Thread Watch only supplies label evidence, so it is collected only when labels are maintained.
+_THREAD_WATCH = (
+    _probe("thread-watch", optional=True),
+    _collect("thread-watch", "--no-progress", "--no-stdout-json", "devices", "fetch-all"),
+)
+
+
 def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
     purge = _Step(_PURGE_ID, "health", "purge", "maintenance", settings.purge_args())
     if maintenance:
@@ -141,9 +150,9 @@ def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
             _LABEL_STEP_ID, "device-label", "maintain", "label-maintenance",
             ("device-label", "--maintain", "--network", network, "--max-evidence-age",
              str(settings.device_label_max_age), "--json", "--summary",
-             *(("--auto-apply",) if settings.device_label_mode == "apply" else ())),
+             *(("--apply",) if settings.device_label_mode == "apply" else ())),
         )
-        collection = (*_COLLECTION[:-1], label, _COLLECTION[-1])
+        collection = (*_COLLECTION[:-1], *_THREAD_WATCH, label, _COLLECTION[-1])
     return (*collection, *unified, _HEALTH, purge, _REPACK)
 
 
@@ -175,7 +184,7 @@ def _label_result(evidence, result, network, automatic):
             else:
                 applied = payload.get("appliedCount")
                 valid = (
-                    type(applied) is int and applied == sum(counts[key] for key in ("insert", "fill", "move", "return"))
+                    type(applied) is int and applied == sum(counts[key] for key in _LABEL_MUTATIONS)
                     and (status, state) == (("applied", "committed") if applied > 0 else
                                             ("no-change", "not-committed"))
                     and evidence.label_acquired
@@ -204,7 +213,7 @@ def _interrupted_label_commit(data_dir, intent):
                 or target == base):
             return "commit-unknown"
         try:
-            current = _digest((data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME).read_bytes())
+            current = digest((data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME).read_bytes())
         except FileNotFoundError:
             current = None
         if current == target:
@@ -553,7 +562,8 @@ class _Run:
                 outcome, reason = "failed", "invalid-label-result"
             else:
                 outcome, reason = "completed", None
-            status = outcome if outcome in {"cancelled", "completed"} else "failed"
+            status = (outcome if outcome in {"cancelled", "completed"}
+                      else "completed" if outcome == "unavailable" and step.optional else "failed")
             fields = dict(
                 status=status, outcome=outcome, reason=reason, exit=result.returncode,
                 duration_s=elapsed_ms / 1000,
@@ -597,8 +607,9 @@ class _Run:
                     else:
                         self.check_identity(step)
                     result = self.results[step.id]
-                    if result["status"] == "failed":
-                        terminal = "error"
+                    if result["status"] == "failed" or result.get("outcome") == "unavailable":
+                        if result["status"] == "failed":
+                            terminal = "error"
                         if step.stage == "probe":
                             reason = ("source-unavailable" if result["outcome"] == "unavailable"
                                       else "preflight-error")

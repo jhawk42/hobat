@@ -64,6 +64,7 @@ HA_MATTER_WS_NETWORK_TOPOLOGY_OUTCOME_FILENAME = "td-ha-matter-ws-network-topolo
 THREAD_WATCH_DEVICES_FILENAME = "td-thread-watch-devices.json"
 
 EVE_TOPOLOGY_FILENAME = "td-eve-topology.json"
+EVE_NATIVE_LAYOUT_FILENAME = "Eve Thread Network Layout.evethreadlayout"
 THREAD_TOOLS_DIAGNOSTICS_FILENAME = "diagnostics.json"
 MERGED_TOPOLOGY_ALL_FILENAME = "td-merged-topology-all.json"
 

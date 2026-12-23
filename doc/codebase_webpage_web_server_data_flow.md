@@ -42,6 +42,8 @@ does one unfiltered read of a configured HTTP(S) review server's
 scope companion. The companion is required for cache availability and every
 HTTP 200/304 response; it binds the exact snapshot bytes and keeps recorder
 state outside network identity, merge, roster, Unified, and health authority.
+Label maintenance can read its names and recent addresses, but that gives the
+inventory no network, merge, roster, or health authority.
 Cache Only can serve a valid pair regardless of age. Normal refresh uses the
 older of the two publication timestamps; requesting the companion never
 starts collection.
@@ -676,7 +678,9 @@ cancellation, and expiry release a dataset's deduplication index only when it
 still belongs to that job, so an older job cannot remove a newer job's entry.
 
 The server-hosted scheduler creates one generic `scheduler` job per chain.
-It reserves the existing source locks in sorted order. From admission through
+It reserves the existing source locks in sorted order, including `thread-watch`.
+In `apply` mode its label step also takes the `device-label` lock, so it cannot
+overlap a dashboard label save. From admission through
 cleanup, ordinary data reads use cache irrespective of age and explicit
 refreshes return JSON 409; a queued pre-admission refresh also cannot start
 afterward. The generic cancel path reaps the active child before the owner guard
@@ -730,6 +734,33 @@ partial, without promoting that preview to the rollback baseline.
 
 ## Device Labels
 
+### Loading the label map
+
+`GET /api/data/td-static-extaddr-device-label.json` serves the label map. Its
+file action is `device-label --maintain --apply --json --summary`, which updates
+the map from [cached files](help_td_cli.md#where-devices-and-names-come-from) and
+starts no collection. `TD_SCHEDULER_DEVICE_LABEL_MODE` controls it, whether or
+not the scheduler is enabled:
+
+| Request | `apply` (default) | `report` or `off` |
+|---|---|---|
+| Ordinary load, fresh map | Serve the saved map | Serve the saved map |
+| Ordinary load, missing or stale map | Update, then serve | Serve the saved map, or 404 if missing |
+| Explicit refresh | Update, then serve | Serve the saved map, or 404 if missing |
+| Cache Only | Never update | Never update |
+| During a nightly run | Never update; an explicit refresh returns 409 | Never update |
+
+If an update fails, an ordinary load serves the saved map and the server logs a
+warning. An explicit refresh, or a load with no saved map, returns the error. If
+the update finds no devices and there is no map, the response is 404. The server
+passes `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` as the sighting age limit.
+
+Map refreshes, `PATCH`, label saves, and the nightly label step in `apply` mode
+share the `device-label` source lock. They cannot run at the same time in one
+server.
+
+### Reading and saving one label
+
 `GET /api/device/{extAddress}` returns the matching primary map entry and its
 stored `eui`, `comment`, and `lastUpdated` when present. It tries the exact
 address, an unambiguous previous address, then an optional `?eui=...` with a
@@ -747,12 +778,16 @@ Comments may have at most 512 characters and no control characters.
 The default GET and legacy PATCH payloads are unchanged.
 
 The server validates the 16-hex-digit address and label, acquires the
-`merge-extaddr` source lock and invokes the `device-label` CLI upsert. Its
+`device-label` source lock and invokes the `device-label` CLI upsert. Its
 result supplies both the status (200 for an existing row, 201 for an insert)
 and the observed-EUI outcome from the same locked operation. Invalid input
 returns 400, CLI failure or timeout returns 502, and an unreadable CLI result
 returns 500. Device API responses use
 `Cache-Control: no-store`.
+
+Changing the label text, through either route or the CLI, removes `labelSource`.
+The name then belongs to the operator, and maintenance never changes it. Saving
+only an EUI or comment keeps `labelSource`.
 
 The browser checks request generation and selected address after both response
 headers and the JSON body arrive. A stale label read cannot overwrite a newer
@@ -762,7 +797,6 @@ The CLI holds a shared file lock across read, validation, backup, and atomic
 replacement, serializing the dashboard save with other CLI writers. The
 server does not acquire this file lock itself. Display lookups use exact
 primary addresses before unambiguous previous addresses and unique EUI matches;
-explicit label
 legacy PATCH edits still target only a primary address.
 
 Device Settings opts in to `GET ?resolution=1` for the lookup kind and

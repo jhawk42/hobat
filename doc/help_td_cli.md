@@ -208,7 +208,7 @@ for arbitrary unlabeled secrets in unrelated third-party output.
 | `source-probe` | Run a fresh live readiness probe for one supported collector source |
 | `unify-dataset` | Materialize a declared source-primary product using cached inputs only |
 | `merge-dataset` (`merge-data`) | Merge Thread (otbr-cli, otbr-restapi, eve, mdns) sources into one cache file; `merge-data` is a compatibility alias |
-| `device-label` (alias `merge-extaddr`) | Read or upsert one device label, or bulk-merge missing extaddr entries into the static map |
+| `device-label` | Fill in and maintain device labels from cached files, read or edit one label, or import labels from a file |
 
 ---
 
@@ -686,8 +686,10 @@ Roster writes are network-scoped. `--roster-label` without `--roster-state`
 preserves the existing designation and monitoring epoch. Setting
 `--roster-state expected` explicitly reactivates a non-Expected device and
 starts a fresh absence-monitoring epoch; equal label/state updates are no-ops.
-Importing the static label map is additive: it does not clear
-Intentionally Offline or Retired designations. Retired remains retained until
+Importing the static label map with `--init-roster-from-label-map` enrolls
+every map row as an expected device. Review the map first, because
+[automatic label rows](#device-label) make it larger. The import is additive:
+it does not clear Intentionally Offline or Retired designations. Retired remains retained until
 explicitly returned to Expected. The dashboard exposes the same confirmed
 per-device lifecycle transitions through `PATCH /api/health/roster/{device_id}`;
 that mutation route is not authenticated, so protect it with the same trusted
@@ -719,6 +721,13 @@ overridden on the server); a timed run can still follow that day. `--quick`
 skips the CLI mesh tables and two REST fetch-all commands and disables CLI
 child expansion; scheduled runs always use the full workflow. Run-now never
 does monthly repack. A printed job ID means accepted, not completed.
+
+Full and quick runs also maintain [device labels](#device-label), unless
+`TD_SCHEDULER_DEVICE_LABEL_MODE` is `off` on the server. The default, `apply`,
+saves changes; `report` only previews them. The `--apply` option of `run-now`
+starts the job and does not change this mode. When labels are maintained, the
+run also probes and collects Thread Watch. An absent Thread Watch service is
+skipped and does not fail the run.
 
 ### `system database repack`
 
@@ -784,238 +793,213 @@ td_cli {merge-dataset,merge-data} ...
 
 ### `device-label`
 
-`--maintain --network extpan:<id>` previews EUI-aware changes from cached
-diagnostics without writing the map or collecting data. The preview uses a
-seven-day age limit by default; override it with `--max-evidence-age`.
-It reports whether evidence used a capture timestamp or file mtime. New
-identities get a `found-<extAddress>` label unless a different
-`--fallback-device-label-prefix` is supplied.
-
-```bash
-python3 src/td_cli.py device-label --maintain --network extpan:0011223344556677 \
-  --json --report label-maintenance.json
-python3 src/td_cli.py device-label --maintain --network extpan:0011223344556677 \
-  --json --apply-preview label-maintenance.json --select CANDIDATE_ID
+```text
+td_cli device-label --maintain [--apply] [--network NETWORK_ID]
+                    [--max-evidence-age SECONDS] [--json [--summary]]
+td_cli device-label --read-extaddr EXTADDR
+td_cli device-label --update-extaddr EXTADDR --device-label LABEL
+                    [--eui EUI [--yes] | --observed-eui EUI] [--comment COMMENT]
+td_cli device-label --merge-input-file FILE [--dry-run]
 ```
 
-Repeat `--select` for each reviewed change. Apply rejects stale reports and
-unknown or blocked selections. Moves preserve the old primary in history;
-an observed old primary can block a move even without an EUI. A successful
-write backs up the previous map. This command does not change the existing
-bulk import, `--sync-eui`, or health-roster workflows.
+All of these work on the label map, `td-static-extaddr-device-label.json`, in
+the data directory. None of them contacts the network or changes the health
+roster. `device-label` with no options prints help.
 
-Use `--json --summary` for counts and source outcomes without per-row
-details. Add `--auto-apply` to apply the eligible decisions in one locked
-transaction (default evidence age: 24 hours). This mode can use retained
-CLI fetch-all and multicast snapshots and direct REST fetch-all results,
-including individually qualified results from partial collections. REST
-items and list exports cannot authorize changes by themselves. A missing
-or unknown network companion is reported as operator-assumed; a bad
-companion or one for a different network blocks the operation.
+#### Maintain labels automatically
 
-The dashboard's ownership-aware save uses `device-label --save-label
-<extAddress>` with a JSON request on stdin. The request carries `deviceLabel`
-and optional `observedEui`, `comment`, and `confirmation`. A confirmation
-uses the `action` and `revision` returned in a proposal for the same draft.
-The map is not modified until any required confirmation has been revalidated
-under the map lock. This is separate from the legacy `--update-extaddr`.
+Preview the changes, then save them:
 
-The new JSON operations report a version, mode, status, and commit state.
-Exit codes are 0 for evaluation or success, 2 for invalid inputs or stale
-reviewed maintenance, 3 for a busy map, 4 for I/O/transaction failure, and
-5 for a rejected or pending ownership change.
+```bash
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain --apply
+```
+
+The preview is a table and writes nothing:
 
 ```text
-td_cli device-label [--read-extaddr EXTADDR | --update-extaddr EXTADDR]
-                    [--device-label DEVICE_LABEL] [--eui EUI | --observed-eui EUI]
-                    [--comment COMMENT] [--yes | --apply]
-td_cli device-label --suggest-ha-matter --network NETWORK_ID
-td_cli device-label --suggest-hap CAPTURE_DIR --network NETWORK_ID
-td_cli device-label --compare-eve CAPTURE_DIR --network NETWORK_ID
-td_cli device-label [bulk-merge-options] [--dry-run]
+ACTION  ADDRESS                               LABEL                   NAME SOURCE  REASON
+move    02aabbccddeeff01 -> 02aabbccddeeff02  Dining Room HomePod     -            known-eui-at-new-address
+insert  02aabbccddeeff03                      Office Sensor           eve          new-device
+insert  02aabbccddeeff06                      found-02aabbccddeeff06  found        new-address-without-eui
+
+Source not used: td-thread-watch-devices.json (missing)
+
+2 insert, 1 move, 1 unchanged
+Preview only. Add --apply to save these changes.
 ```
 
-`merge-extaddr` is a compatibility alias for `device-label`.
-Single-record operations use the configured data directory's
-`td-static-extaddr-device-label.json`:
+`--apply` checks the cached files again and saves in one step, so it can differ
+from an earlier preview if those files changed.
+
+| Action | Meaning |
+|---|---|
+| `insert` | Add a new device, with or without an EUI. |
+| `fill` | Add a missing EUI. A stored EUI is never replaced. |
+| `move` | A known EUI is at a new address. Move its row there and keep the old address in `previousExtAddresses`. |
+| `return` | A known EUI is back at one of its previous addresses. |
+| `relabel` | Give an automatically named device a better or updated name. |
+| `unchanged` | Nothing to do. Counted, but not listed in the table. |
+| `skipped` | Not enough evidence yet. The reason says why. |
+| `conflict` | The files or the map disagree. Nothing changes for that address. |
+
+Options:
+
+- `--network extpan:<16-hex>` is rarely needed. Without it, Hobat uses
+  `TD_EXT_PAN_ID`, then `extPanId` in the cached
+  `td-otbr-cli-thread-network-info.json`.
+- `--max-evidence-age SECONDS` sets the oldest device sighting to use, for both
+  preview and apply. The default is `86400` (24 hours). Names have no age limit.
+- `--json` prints the full result. Add `--summary` for counts and sources only.
+
+#### Where devices and names come from
+
+| Cached file | Finds devices | Gives names |
+|---|---|---|
+| OTBR CLI: `td-otbr-cli-networkdiag-fetch-all.json`, `td-otbr-cli-networkdiag-multicast-network.json` | Yes | No |
+| OTBR REST: `td-otbr-restapi-diagnostics-fetch-all.json`, `td-otbr-restapi-diagnostics-list.json` | Yes | No |
+| Thread Tools: `diagnostics.json` | Yes | No |
+| Border routers (MeshCoP): `td-mdns-scopes-br.json` | Only with a unique name | Yes |
+| HA Matter: `td-ha-matter-ws-devices-fetch-all.json` | Only with a unique name | Yes |
+| Thread Watch: `td-thread-watch-devices.json` | Only with a unique name | Yes |
+| HomeKit (HAP): `td-mdns-scopes-hap.json` | No | Yes |
+| Eve: `Eve Thread Network Layout.evethreadlayout` | No | Yes |
+
+- **Only with a unique name:** these three files alone add a device only if it
+  has a name that no other device uses. Otherwise it waits until a diagnostics
+  file (OTBR or Thread Tools) shows it.
+- **Bad files do not stop the run.** A file that is missing, malformed, or from
+  another network is listed as `Source not used` and skipped. A file with no
+  network information is assumed to belong to the selected network.
+- **One EUI at several addresses:** the newest diagnostics sighting wins. If the
+  newest sightings tie, nothing changes until a later run.
+- **An EUI learned late:** a device can be added again at a new address before
+  its EUI is known. When the EUI shows that it is an existing device, the older
+  row moves to the new address and the automatic row is removed. If you have
+  changed that automatic row, Hobat reports a conflict and keeps both.
+- **A changed address without an EUI:** Hobat cannot tell that it is the same
+  device. It adds a new row and the old one stays. The leftover row is harmless.
+
+#### How names are chosen
+
+The first usable name wins. `labelSource` records where it came from:
+
+| Order | `labelSource` | Name |
+|---|---|---|
+| 1 | `mdns-br` | Border router name |
+| 2 | `ha-matter` | Home Assistant Matter node label |
+| 3 | `eve` | Eve name, matched by IPv6 address |
+| 4 | `mdns-hap` | HomeKit name, matched by IPv6 address |
+| 5 | `thread-watch` | Thread Watch name |
+| 6 | `generated` | Product label, or vendor and model, from HA Matter |
+| 7 | `found` | `found-<extAddress>`, when no source has a name |
+
+If several devices would get the same name, Hobat adds the last four digits of
+the address, such as `Office Sensor #ff03`.
+
+**You own every name without `labelSource`.** Hobat never changes it. The one
+exception is a label that is still exactly `found-` plus the device's current or
+a previous address. For your names that start with `found-` or contain
+`unknown`, the preview can show a `Name hint`; it does not apply it.
+
+Hobat refreshes a name with `labelSource` when a better source has one or the
+same source reports a new one. It never switches to a lower-ranked source.
+Changing the label text, here or in the dashboard, removes `labelSource`.
+
+#### Exit codes for `--maintain`
+
+| Code | Meaning |
+|---|---|
+| `0` | Success, including when there is nothing to change |
+| `2` | Invalid option or label map, or unknown network |
+| `3` | Another process is using the label map; try again |
+| `4` | File read or write failure |
+| `5` | The label map gives one address or EUI to more than one device |
+
+#### Automatic updates
+
+The web server uses `TD_SCHEDULER_DEVICE_LABEL_MODE` for nightly runs and for
+ordinary dashboard loads:
+
+| Mode | Nightly run | Dashboard load |
+|---|---|---|
+| `apply` (default) | Saves changes | Saves changes if the map is missing or stale |
+| `report` | Previews changes | Serves the saved map |
+| `off` | Skips labels | Serves the saved map |
+
+See [Device Labels in the data-flow guide](codebase_webpage_web_server_data_flow.md#device-labels)
+for refresh failures and requests during a nightly run.
+
+#### Read or edit one label
 
 ```bash
-# Read one mapping without writing.
+# Read one label without writing.
 PYTHONPATH=src python3 -m td_cli --datadir ./data \
   device-label --read-extaddr 4e866ce96501b9ed
 
-# Update an existing mapping or insert it when absent.
+# Change a label, or add it if the address is new.
 PYTHONPATH=src python3 -m td_cli --datadir ./data \
   device-label --update-extaddr 4e866ce96501b9ed \
   --device-label "Office Sensor"
 ```
 
-Read success writes one JSON object to stdout, including stored `eui`,
-`comment`, and `lastUpdated` when present:
+A read prints one JSON object, including `eui`, `comment`, and `lastUpdated`
+when stored. It also finds a device by a previous address:
 
 ```json
 {"deviceLabel": "Office Sensor", "extAddress": "4e866ce96501b9ed"}
 ```
 
-Upsert success adds an `operation` field:
+An update adds `operation`, which is `inserted` or `updated`. This field is not
+saved:
 
 ```json
 {"deviceLabel": "Office Sensor", "extAddress": "4e866ce96501b9ed", "operation": "updated"}
 ```
 
-`--eui` accepts a nonzero 64-bit hexadecimal EUI (with optional colons or
-hyphens). Replacing a different stored EUI requires `--apply` or `--yes`;
-neither flag permits taking another row's EUI. `--comment ""` clears a
-comment. `--observed-eui` is best effort; its `euiOutcome` reports whether
-the observation was recorded, matched, or skipped.
+- `--eui` (or `--eui64`) accepts 16 hexadecimal digits, with optional colons or
+  hyphens. Replacing a different stored EUI requires `--yes`. An EUI that
+  belongs to another row is always rejected.
+- `--observed-eui` records the EUI only if the row has none and no other row
+  owns it. `euiOutcome` in the result says what happened.
+- `--comment ""` clears a comment. Omit `--comment` to keep it.
+- Labels allow Unicode, are trimmed, must contain 1–128 characters, and cannot
+  contain control characters. A blank label does not delete a record.
+- Use the current address for updates. A previous address is rejected.
 
-Changed rows receive UTC `lastUpdated`. Real writes serialize under a
-per-map lock (exit `7` if busy) and keep one previous `.bak` copy. No-op edits
-leave the original map and backup untouched. Bulk merges still write by
-default; `--dry-run` previews them without locking or writing. New
-name-derived labels omit their declared DNS-SD service suffix.
-
-EUI sync defaults to a cache-only JSON preview. Specify the network as
-`extpan:<16-hex-digits>` and optionally select `--source health-roster`
-instead of `cache`. The default maximum evidence age is seven days; use
-`--max-evidence-age SECONDS` to change it. Without explicit capture
-directories, sync only fills missing EUIs with qualified cache evidence.
-Roster evidence is report-only.
-Direct REST results must match their diagnostic item's creation time and fall
-within the recorded collection interval.
-Return, duplicate merge, and `--keep` are not enabled.
-
-Each default cache preview candidate includes an `explanation` alongside its
-`state` and `reason`. `already-matching` means qualified cache evidence
-matches the stored EUI at that address; it needs no write. A stored EUI
-without a qualifying observation is `ineligible` with reason
-`no-qualified-observation`. `unproven-succession` means the same EUI is
-associated with multiple addresses, not that an address move has been proven.
-Conflicting values are reported separately. Roster projections are not
-qualified cache observations.
+#### Import labels from a file
 
 ```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --sync-eui --network extpan:0011223344556677 > label-sync-preview.json
-# Inspect the preview before applying anything. Use --select ID (repeatable)
-# instead of --all-eligible to apply only specific reviewed candidates.
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --sync-eui --network extpan:0011223344556677 --apply \
-  --from-preview label-sync-preview.json --all-eligible
+PYTHONPATH=src python3 -m td_cli --datadir ./data \
+  device-label --merge-input-file my-labels.json --dry-run
 ```
 
-Repeat the same source and evidence age options on apply. Changes
-to the map, evidence, or candidate decisions invalidate the preview.
-Previews generated before the status and explanation changes must be
-regenerated before apply.
+The file must be a JSON list of records with an extended address and a
+`deviceLabel` or `name`. The path can be relative to the current directory or
+the data directory. Import adds only addresses that the map does not have.
+Imported names have no `labelSource`, so Hobat treats them as yours. Remove
+`--dry-run` to save.
 
-To preview a label move, supply retained `--before-capture` and
-`--after-capture` directories. They must include `run.meta`, the diagnostic
-snapshot and scope companion, and the bracketing network-info reads with
-their companions. The two captures must be recent, ordered and verified
-on the selected network. A move requires the same EUI in valid replies
-from two different extended addresses, with no observed overlap or
-ownership conflict.
-
-```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --sync-eui --network "$NET" --before-capture "$BEFORE" \
-  --after-capture "$AFTER" > rekey-preview.json
-# Inspect the preview. Replace CANDIDATE_ID with the approved rekey ID.
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --sync-eui --network "$NET" --before-capture "$BEFORE" \
-  --after-capture "$AFTER" --apply --from-preview rekey-preview.json \
-  --select CANDIDATE_ID
-```
-
-Capture-pair mode requires explicit selection and does not accept
-`--all-eligible`. A rekey preserves the label and comment and saves the
-displaced map address in `previousExtAddresses`. Incomplete child-table
-coverage is shown in the preview; the move is not proof of absence and
-does not authorize health-roster retirement.
-
-For a read-only HA Matter name preview:
-
-```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --suggest-ha-matter --network "$NET" > ha-matter-label-preview.json
-```
-
-The preview uses only the catalog's HA Matter Devices inventory, with an
-observed network companion bound to that snapshot by SHA-256. A candidate
-needs the same row's `thread.extAddress`, matching `thread.extendedPanId`,
-and `matter.rawNodeLabel` (endpoint 0 Basic Information `NodeLabel`). Older
-inventories without the raw attribute field do not offer names; the display
-name cannot prove provenance. Equal valid names are grouped, different valid
-names for one address conflict, and existing primary or previous map
-addresses are ineligible. JSON includes candidate IDs, row evidence pointers,
-and input fingerprints. Keep the output private. Preview mode does not
-run a collector or write the label map.
-
-`--suggest-hap CAPTURE_DIR` is a separate read-only preview. It requires a
-fresh paired capture: `network-start/`, `otbr/`, `hap/`, and `network-end/`
-each hold their source snapshot and network companion. `hap-capture.json`
-binds both files per stage with SHA-256 digests, exit status, and UTC epoch
-start/end times. The independent Thread checks must agree on the selected
-Extended PAN ID and /64 OMR prefix. An operator-declared HAP network on its
-own is not enough.
-
-The preview matches a HAP `_hap._udp.local.` OMR address to a single
-Thread extended address. The OTBR address and IPv6 list must come from the
-same correlated raw diagnostic reply. Both observations must be at most
-24 hours old and no more than one hour apart. Existing primary and
-previous addresses are excluded. The result keeps the original service
-name and decoded category separate and reports conflicts, ambiguous
-matches, and ineligible evidence. No collector or apply runs in preview
-mode.
-
-`--compare-eve CAPTURE_DIR` reads the native Eve layout from the configured
-data directory and reuses the verified OTBR side of the paired capture.
-Pass `--network` only after confirming the export came from that network.
-Only exact IPv6 matches within the verified OMR prefix are compared; multiple
-Thread addresses are flagged as ambiguous. A unique match is still
-`unverified` because the Eve observation time is unknown. The JSON
-`comparisons` report flags addresses already saved in the map or its history.
-It is not a suggestion preview and cannot be applied.
-
-To save reviewed HA Matter or HAP suggestions, repeat the original preview
-command with the same network and inputs, adding `--apply`, `--from-preview`,
-and one or more `--select ID` flags. For example:
-
-```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data device-label \
-  --suggest-ha-matter --network "$NET" --apply \
-  --from-preview ha-matter-label-preview.json --select "$ID"
-```
-
-Only `resolved` IDs qualify; `--all-eligible` is not supported. The entire
-saved preview is revalidated under the shared map lock. Changed inputs,
-changed decisions, or expired HAP evidence reject the whole batch. The
-command adds only absent addresses, preserves current labels and their
-history, and updates the map in one atomic replacement after backing up
-an existing map. A successful write invalidates the old preview; generate
-a fresh preview rather than replaying it.
-
-`operation` is `inserted` for a new mapping and `updated` for an existing one.
-It is response metadata and is not persisted. ExtAddresses are normalized to
-lowercase. Upsert preserves unrelated records and fields, sorts the map, and
-atomically replaces the file. If the map is missing, upsert creates it;
-single-record read returns exit code `4` instead.
-
-Single-record exit codes:
+#### Exit codes for read, update, and import
 
 | Code | Meaning |
 |---|---|
-| `0` | Read or upsert succeeded |
+| `0` | Success |
 | `2` | Invalid option combination or missing required option |
-| `3` | File access or atomic-write failure |
-| `4` | Static map is missing during read |
-| `5` | Invalid extAddress, label, JSON shape, map record, or duplicate normalized extAddress |
-| `6` | Valid extAddress is not present during read |
+| `3` | File access or write failure |
+| `4` | Label map missing (read) or import file missing |
+| `5` | Invalid address, label, EUI, or map record, or an address or EUI that another row owns |
+| `6` | Address not found (read) |
+| `7` | Another process is using the label map; try again |
 
-Labels allow Unicode, are trimmed, must contain 1–128 characters, and cannot
-contain control characters. ExtAddress must contain exactly 16 hexadecimal
-characters. Blank labels do not delete mappings.
+#### Backups
+
+Writes are atomic, and only one process can write at a time. Changed rows get a
+new UTC `lastUpdated`. If nothing changes, no file is written.
+
+- `td-static-extaddr-device-label.json.bak` is the map before the latest write.
+- `td-static-extaddr-device-label.json.bak-YYYY-MM-DD` is the map before the
+  first write of that UTC day. Hobat keeps the newest five.
 
 ---
 
@@ -1102,7 +1086,7 @@ When `TD_DATA_DIR` points at an empty or partially populated directory, command 
 | `otbr-cli` | none | `td-static-extaddr-device-label.json` | Continue with no enrichment and log a warning |
 | `mdns` | none | none | Continue unless the runtime browse/discovery itself fails |
 | `process-eve` | `Eve Thread Network Layout.evethreadlayout` | none | Return `4` when the file is missing |
-| `device-label` (alias `merge-extaddr`) | Bulk merge: merge input. Single read and EUI sync: static map. Single upsert: none. | none | Missing required input returns `4`. Bulk merge and upsert can create a missing map atomically. |
+| `device-label` | `--read-extaddr`: label map. `--merge-input-file`: the named file. `--maintain` and `--update-extaddr`: none. | `--maintain`: label map and [cached sources](#where-devices-and-names-come-from) | Missing required input returns `4`. `--maintain` reports and skips a missing source. Saving creates a missing map. |
 | `merge-dataset` | `td-otbr-cli-thread-network-info.json` | `td-static-extaddr-device-label.json` and the merge source files listed in the plan | Return `4` when the seed is missing or no viable optional source loads |
 | `otbr-restapi` | none, unless an explicit file argument is used by a mutating set command | command-dependent | Preserve OTBR REST API exit-code semantics |
 
@@ -1485,34 +1469,48 @@ usage: td_cli process-eve [-h]
 usage: td_cli merge-dataset [-h]
 ```
 
-### `device-label` usage (alias `merge-extaddr`)
+### `device-label` usage
 
 ```
-usage: td_cli device-label [-h] [--merge-mdns-br | --merge-topology-all]
-                             [--read-extaddr EXTADDR | --update-extaddr EXTADDR]
-                             [--device-label DEVICE_LABEL]
-                             [--merge-input-file MERGE_INPUT_FILE]
-                             [--merge_name_override] [--datadir DATADIR]
+usage: td_cli device-label [-h] [--maintain | --read-extaddr EXTADDR |
+                           --update-extaddr EXTADDR | --merge-input-file FILE]
+                           [--apply] [--network NETWORK_ID]
+                           [--max-evidence-age SECONDS] [--json] [--summary]
+                           [--device-label DEVICE_LABEL] [--eui EUI |
+                           --observed-eui OBSERVED_EUI] [--comment COMMENT]
+                           [--yes] [--dry-run] [--datadir DATADIR]
+
+Maintain the static Thread device label map from cached files.
 
 options:
   -h, --help            show this help message and exit
-  --merge-mdns-br       Use td-mdns-scopes-br.json instead of the default
-                        merge input file
-  --merge-topology-all  Use td-merged-topology-all.json instead of the
-                        default merge input file
+  --maintain            Preview new, moved, and renamed devices found in
+                        cached files
   --read-extaddr EXTADDR
-                        Read one deviceLabel by 16-digit extAddress as JSON
+                        Read one label as JSON
   --update-extaddr EXTADDR
-                        Update or insert one deviceLabel by 16-digit
-                        extAddress
+                        Add or change one label
+  --merge-input-file FILE
+                        Import missing addresses and labels from a file you
+                        choose
+  --apply               Save the changes found by --maintain
+  --network NETWORK_ID  Network for --maintain (default: TD_EXT_PAN_ID, then
+                        cached network info)
+  --max-evidence-age SECONDS
+                        Oldest device sighting --maintain uses (default:
+                        86400)
+  --json                Print --maintain results as JSON
+  --summary             Omit per-device rows from --maintain --json
   --device-label DEVICE_LABEL
-                        Device label for --update-extaddr
-  --merge-input-file MERGE_INPUT_FILE
-                        Merge input file name (default:
-                        td-otbr-cli-networkdiag-fetch-all.json)
-  --merge_name_override
-                        If set, replace static Unknown device_label values
-                        with merge input name for matching extaddr entries
+                        Label for --update-extaddr
+  --eui, --eui64 EUI    EUI-64 for --update-extaddr
+  --observed-eui OBSERVED_EUI
+                        Record EUI-64 only if not already stored or owned
+  --comment COMMENT     Comment for --update-extaddr; empty clears it
+  --yes                 Allow --eui to replace a stored EUI
+  --dry-run             Preview --merge-input-file without writing
   --datadir DATADIR     Data directory for JSON reads/writes (takes precedence
-                        over TD_DATA_DIR)
+                        over TD_DATA_DIR). If omitted and TD_DATA_DIR is
+                        unset: use /data when present; otherwise create/use
+                        ./data under the current run directory.
 ```

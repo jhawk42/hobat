@@ -44,7 +44,7 @@ Optional operator-managed inputs in data directory include:
 
 - `Eve Thread Network Layout.evethreadlayout` from Eve app
 - `diagnostics.json` from Thread Tools
-- `td-static-extaddr-device-label.json`
+- `td-static-extaddr-device-label.json` (Hobat can fill it in; see [Device Labels](#device-labels))
 
 
 Install development and test dependencies from the repository root:
@@ -317,17 +317,26 @@ Set these variables for `td_webserver` directly or in the Compose service's
 | `TD_SCHEDULER_ENABLED` | Off by default; set `1` to enable. |
 | `TD_SCHEDULER_START_TIME` | Local 24-hour `HH:MM`; defaults to `04:25`. |
 | `TD_SCHEDULER_KEEP_DAYS` | Optional positive override for nightly and System purge; otherwise 10. |
-| `TD_SCHEDULER_DEVICE_LABEL_MODE` | `off` (default), `report` (preview only), or `apply` (write eligible changes). Runs before `merge-dataset` and uses only cached evidence. |
-| `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` | Maximum cache evidence age for label maintenance, 86400 by default. Also applies to quick runs and retained snapshots. |
-
-Start with `report` and check source freshness, scope, decision counts, and
-conflicts in the scheduler job. An apply failure does not stop independent
-downstream processing. If the job reports `commit-unknown`, inspect the map
-before retrying; an updated backup does not prove a map commit. `merge-dataset`
-loads the latest saved map to fill missing labels; it preserves existing
-collector labels. Unified does not overlay the map onto raw collector labels.
+| `TD_SCHEDULER_DEVICE_LABEL_MODE` | `apply` (default) saves label updates, `report` only previews them, and `off` skips them. Uses cached files only. Also controls whether loading the dashboard can update labels, even when the timer is off. |
+| `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` | Oldest device sighting that label updates use; 86400 (24 hours) by default. |
 | `TD_EXT_PAN_ID` | Required when enabled; the target network's Extended PAN ID. |
 | `TZ` | Normal process timezone, e.g. `America/New_York`; verify the status zone, offset and next local/UTC slot before relying on the schedule. Restart after changing it. |
+
+**Upgrading:** label updates used to be off by default. If the scheduler is
+enabled and you have not set a mode, nightly runs now save label changes.
+Set `TD_SCHEDULER_DEVICE_LABEL_MODE` to `report` or `off` to prevent that.
+
+Nightly and quick runs update [device labels](#device-labels) just before
+`merge-dataset`, which uses the saved map to fill missing labels but keeps
+labels that collectors already supplied. Unified does not overlay the map onto
+raw collector labels. Unless the mode is `off`, the run also probes and
+collects Thread Watch; if that service is absent, the run skips it and does
+not fail.
+
+Check the counts, conflicts, and skipped sources in **System → Jobs**. A failed
+label update does not stop the later steps. If the job reports
+`commit-unknown`, inspect the map before retrying; an updated backup does not
+prove that the map was saved.
 
 The timer runs the full source workflow, then cache-only Unified and health
 processing, then permanently purges expired health records if health succeeds.
@@ -353,8 +362,8 @@ See [CLI Reference](doc/help_td_cli.md), [OTBR REST CLI Reference](doc/help_td_r
 
 ## Device Labels
 
-The authoritative label map is `td-static-extaddr-device-label.json`. Each
-record maps a 16-hex-digit `extAddress` to a `deviceLabel`:
+Device labels are saved in `td-static-extaddr-device-label.json`, the label
+map. Each record gives an `extAddress` (16 hex digits) a `deviceLabel`:
 
 ```json
 [
@@ -364,6 +373,37 @@ record maps a 16-hex-digit `extAddress` to a `deviceLabel`:
   }
 ]
 ```
+
+### Let Hobat fill in labels
+
+Hobat can find devices and names in files it has already cached. It does not
+contact the network. Preview the changes, then save them:
+
+```bash
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain
+PYTHONPATH=src python3 -m td_cli --datadir ./data device-label --maintain --apply
+```
+
+This step:
+
+- adds new devices and gives them the best name it can find;
+- keeps a label with its device when a known EUI appears at a new address; and
+- fills in missing EUIs.
+
+**Hobat never changes a name you wrote.** It marks its own names with
+`labelSource` and refreshes only those. When you edit a label, the mark is
+removed and the name is yours. A device with no usable name is called
+`found-<extAddress>` until you or a later update names it.
+
+By default, nightly runs save these updates. So does an ordinary dashboard load
+when the saved map is missing or stale. Set
+[`TD_SCHEDULER_DEVICE_LABEL_MODE`](#nightly-optional-scheduler) to `report` or
+`off` to stop both. **Cache Only** loads never change labels.
+
+See the [CLI reference](doc/help_td_cli.md#device-label) for the sources, name
+order, and exit codes.
+
+### Edit a label
 
 Select a device in the topology or table, open **Device Settings**, edit the
 label, and apply the change. Labels are trimmed, may contain Unicode display
@@ -389,7 +429,7 @@ mDNS vendor and model information for OTBR topology nodes.
 Use the close button in a node or edge popup to dismiss it without changing
 the selected device, including on touch screens.
 
-The same operation is available through the CLI:
+You can also edit a label from the command line:
 
 ```bash
 PYTHONPATH=src python3 -m td_cli --datadir ./data \
@@ -397,12 +437,22 @@ PYTHONPATH=src python3 -m td_cli --datadir ./data \
   --device-label "Office Sensor"
 ```
 
-`merge-extaddr` remains a compatibility alias. Every real edit uses the shared
-map lock and preserves the previous map as `.bak`; a no-op leaves both files
-unchanged. An explicit CLI edit can set `--eui` or `--comment`; replacing a
-different stored EUI requires `--apply` (or `--yes`). Bulk merges accept
-`--dry-run` and strip the declared DNS-SD suffix from new name-derived labels.
-Primary addresses take precedence over previous addresses when looking up labels.
+You can also set `--eui` or `--comment`. Replacing a different stored EUI
+requires `--yes`. To import labels from a JSON file you choose, use
+`--merge-input-file FILE`; add `--dry-run` to preview.
+
+Before each save, Hobat copies the previous map to a `.bak` file. It also keeps
+the map as it was before the first save of each UTC day, as
+`td-static-extaddr-device-label.json.bak-YYYY-MM-DD`, for the newest five such
+days. If nothing changes, no file is written.
+
+Label updates never change the health roster. However,
+`health process-dataset --init-roster-from-label-map` enrolls every row in the
+map as an expected device. Review the map first, because automatic rows make it
+larger.
+
+When looking up a label, current addresses take precedence over previous
+addresses.
 
 ## Docker
 
@@ -499,6 +549,7 @@ Table and Topology views hide addresses that Thread Watch marks as retired
 to Topology when switching to the dataset's default view is enabled. Its
 digest-bound `.network.json` companion records unknown network scope, so this
 inventory is not admitted to merge authority, health, or the device roster.
+[Label maintenance](#device-labels) can use its names and recently seen addresses.
 Explicit child rows enrich a uniquely matching router's `children` inventory
 using the child's RLOC16 router prefix and `parentExtAddress`; this derived
 relationship does not add fresh OTBR mode, timeout, reachability, or link

@@ -11,7 +11,7 @@ from td_const import (
     EXTADDR_DEVICE_LABEL_MAP_FILENAME, MERGED_TOPOLOGY_ALL_FILENAME, OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
     OTBR_RESTAPI_DATASET_ACTIVE_FILENAME,
 )
-from td_device_label_sync import _digest
+from td_device_label_sources import digest as _digest
 from td_logging import format_event
 from td_network_identity import NetworkScope
 from td_scheduler import SchedulerSettings
@@ -21,7 +21,7 @@ from util_data import write_network_scope
 
 
 _NETWORK = "0123456789abcdef"
-_SETTINGS = SchedulerSettings(ext_pan_id=_NETWORK)
+_SETTINGS = SchedulerSettings(ext_pan_id=_NETWORK, device_label_mode="off")
 _MONTHLY = date(2026, 11, 8)
 _NOW = datetime(2026, 11, 8, 4, 20, tzinfo=timezone.utc)
 _ACTIVE = "otbr-restapi --raw node dataset active get"
@@ -277,6 +277,27 @@ def test_cancelled_label_step_preserves_verified_commit_state(tmp_path, replace_
             "committed" if replace_map else "not-committed"
         )
     asyncio.run(exercise())
+
+
+_WATCH_PROBE = "source-probe --source thread-watch --json"
+_WATCH_FETCH = "thread-watch --no-progress --no-stdout-json devices fetch-all"
+
+
+@pytest.mark.parametrize("exit_code,probe_status,fetched", [
+    (0, "completed", True), (1, "completed", False), (2, "failed", False),
+])
+def test_thread_watch_is_collected_for_labels_and_may_be_absent(tmp_path, exit_code, probe_status, fetched):
+    fake = _Fake(tmp_path, outcomes={_WATCH_PROBE: RunnerResult(exit_code)})
+    summary = fake.run(settings=replace(_SETTINGS, device_label_mode="report"))
+    commands = [" ".join(args) for args in fake.argv]
+    label = next(index for index, command in enumerate(commands) if command.startswith("device-label "))
+    assert (_WATCH_FETCH in commands[:label]) == fetched
+    steps = summary["steps"]
+    assert steps["thread-watch:probe"]["status"] == probe_status
+    assert steps["thread-watch:devices-fetch-all"]["status"] == ("completed" if fetched else "skipped")
+    # The fake runner prints no label result, so only that step may fail when the service is absent.
+    failed = {key for key, step in steps.items() if step["status"] == "failed"}
+    assert failed - {"thread-watch:probe"} == {"device-label:maintain"}
 
 
 def _reconcile(records, summary, fake):

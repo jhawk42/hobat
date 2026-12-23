@@ -596,8 +596,7 @@ def _add_merge_commands(subparsers: argparse._SubParsersAction) -> None:
     )
     subparsers.add_parser(
         "device-label",
-        aliases=["merge-extaddr"],
-        help="Maintain the device label map (merge-extaddr is a compatibility alias)",
+        help="Maintain, read, or edit the device label map",
         add_help=False,
     )
 
@@ -688,7 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge-dataset
         usage: td_cli merge-dataset [-h] ...
 
-    device-label (alias: merge-extaddr)
+    device-label
         usage: td_cli device-label [-h] ...
 
 """
@@ -704,7 +703,6 @@ def build_parser() -> argparse.ArgumentParser:
         "system": subparsers._name_parser_map["system"],
         "merge-dataset": subparsers._name_parser_map["merge-dataset"],
         "device-label": subparsers._name_parser_map["device-label"],
-        "merge-extaddr": subparsers._name_parser_map["merge-extaddr"]
     }
 
     return parser
@@ -1393,7 +1391,6 @@ _FAMILY_DISPATCHERS = {
     "merge-dataset": _dispatch_merge,
     "merge-data": _dispatch_merge,
     "device-label": _dispatch_merge,
-    "merge-extaddr": _dispatch_merge,
 }
 
 
@@ -1452,11 +1449,9 @@ def _run_command(
         and args.restapi_command == "diagnostics"
         and extras[:1] == ["multicast"]
     ) or (
-        args.command in ("device-label", "merge-extaddr")
-        and any(option.partition("=")[0] in (
-            "--read-extaddr", "--update-extaddr", "--sync-eui", "--suggest-ha-matter", "--suggest-hap",
-            "--compare-eve", "--maintain", "--save-label",
-        ) for option in extras)
+        args.command == "device-label"
+        and any(option.partition("=")[0] in ("--read-extaddr", "--update-extaddr", "--maintain", "--save-label")
+                for option in extras)
     ) or (
         args.command == "otbr-cli"
         and args.cli_command == "device"

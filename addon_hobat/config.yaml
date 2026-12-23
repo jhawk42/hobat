@@ -38,6 +38,7 @@ schema:
   scheduler_enabled: bool
   scheduler_start_time: "str?"
   scheduler_keep_days: "int?"
+  scheduler_device_label_mode: "list(off|report|apply)?"
   ext_pan_id: "str?"
   TD_DEBUG_LEVEL: "list(DEBUG|INFO|WARNING|ERROR)?"
 webui: "http://[HOST]:[PORT:9165]/"

@@ -262,7 +262,8 @@ class MergeExtaddrFilesTests(unittest.TestCase):
             [
                 "--read-extaddr",
                 "4e866ce96501b9ed",
-                "--merge-mdns-br",
+                "--merge-input-file",
+                "td-mdns-scopes-br.json",
             ],
         )
         for argv in invalid_argv:
@@ -290,14 +291,12 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 ],
             )
 
-            num_added, added_entries, num_overridden, overridden_entries = merge_extaddr_files(
+            num_added, added_entries = merge_extaddr_files(
                 static_path,
                 topology_path,
             )
 
             self.assertEqual(num_added, 1)
-            self.assertEqual(num_overridden, 0)
-            self.assertEqual(overridden_entries, [])
             self.assertEqual(
                 added_entries,
                 [
@@ -318,7 +317,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 updated_static,
             )
 
-    def test_main_merge_mdns_br_creates_map_from_ext_address_records(self) -> None:
+    def test_main_import_creates_map_from_ext_address_records(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             data_dir = Path(temp_dir)
             self._write_json(
@@ -334,7 +333,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
 
             stdout = StringIO()
             with redirect_stdout(stdout):
-                rc = main(["--datadir", temp_dir, "--merge-mdns-br", "--dry-run"])
+                rc = main(["--datadir", temp_dir, "--merge-input-file", "td-mdns-scopes-br.json", "--dry-run"])
             self.assertEqual(rc, 0)
             self.assertIn("8ae5e52d91217aec: Dining Room HomePod", stdout.getvalue())
             self.assertNotIn("._meshcop.", stdout.getvalue())
@@ -342,7 +341,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
 
             stdout = StringIO()
             with redirect_stdout(stdout):
-                rc = main(["--datadir", temp_dir, "--merge-mdns-br"])
+                rc = main(["--datadir", temp_dir, "--merge-input-file", "td-mdns-scopes-br.json"])
 
             self.assertEqual(rc, 0)
             self.assertIn("Added 1 new extaddr entry", stdout.getvalue())
@@ -368,7 +367,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 [{"extAddress": "2000000000000000", "deviceLabel": "Unknown-0x0800"}],
             )
 
-            num_added, added_entries, _, _ = merge_extaddr_files(
+            num_added, added_entries = merge_extaddr_files(
                 static_path,
                 topology_path,
             )
@@ -378,106 +377,6 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 added_entries,
                 [{"extaddr": "2000000000000000", "device_label": "Unknown-0x0800"}],
             )
-
-    def test_main_generates_fallback_labels_for_unlabeled_records(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            data_dir = Path(temp_dir)
-            self._write_json(
-                data_dir / "topology.json",
-                [{"extAddress": "2000000000000000"}],
-            )
-
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                rc = main(
-                    [
-                        "--datadir",
-                        temp_dir,
-                        "--merge-input-file",
-                        "topology.json",
-                        "--fallback-device-label-prefix",
-                        "found",
-                    ]
-                )
-
-            self.assertEqual(rc, 0)
-            self.assertIn("Added 1 new extaddr entry", stdout.getvalue())
-            self.assertEqual(
-                self._read_json(data_dir / "td-static-extaddr-device-label.json"),
-                [
-                    {
-                        "extAddress": "2000000000000000",
-                        "deviceLabel": "found-2000000000000000",
-                        "lastUpdated": "2026-11-18T05:19:45Z",
-                    }
-                ],
-            )
-
-    def test_merge_name_override_off_does_not_replace_unknown_label(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            static_path = temp_path / "td-static-extaddr-device-label.json"
-            topology_path = temp_path / "topology.json"
-
-            self._write_json(
-                static_path,
-                [{"extaddr": "3000000000000000", "device_label": "Unknown-0x1234"}],
-            )
-            self._write_json(
-                topology_path,
-                [{"extaddr": "3000000000000000", "name": "Office HomePod"}],
-            )
-
-            num_added, added_entries, num_overridden, overridden_entries = merge_extaddr_files(
-                static_path,
-                topology_path,
-            )
-
-            self.assertEqual(num_added, 0)
-            self.assertEqual(added_entries, [])
-            self.assertEqual(num_overridden, 0)
-            self.assertEqual(overridden_entries, [])
-
-            updated_static = self._read_json(static_path)
-            self.assertEqual(updated_static[0]["device_label"], "Unknown-0x1234")
-
-    def test_merge_name_override_on_replaces_unknown_label_with_name(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            static_path = temp_path / "td-static-extaddr-device-label.json"
-            topology_path = temp_path / "topology.json"
-
-            self._write_json(
-                static_path,
-                [{"extaddr": "4000000000000000", "device_label": "Unknown Device"}],
-            )
-            self._write_json(
-                topology_path,
-                [{"extaddr": "4000000000000000", "name": "Garage HomePod"}],
-            )
-
-            num_added, added_entries, num_overridden, overridden_entries = merge_extaddr_files(
-                static_path,
-                topology_path,
-                merge_name_override=True,
-            )
-
-            self.assertEqual(num_added, 0)
-            self.assertEqual(added_entries, [])
-            self.assertEqual(num_overridden, 1)
-            self.assertEqual(
-                overridden_entries,
-                [
-                    {
-                        "extaddr": "4000000000000000",
-                        "old_device_label": "Unknown Device",
-                        "new_device_label": "Garage HomePod",
-                    }
-                ],
-            )
-
-            updated_static = self._read_json(static_path)
-            self.assertEqual(updated_static[0]["device_label"], "Garage HomePod")
 
     def test_merge_preserves_existing_record_keys_and_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -507,21 +406,18 @@ class MergeExtaddrFilesTests(unittest.TestCase):
             result = merge_extaddr_files(
                 static_path,
                 topology_path,
-                merge_name_override=True,
             )
 
             self.assertEqual(result[0], 1)
-            self.assertEqual(result[2], 1)
             self.assertEqual(
                 self._read_json(static_path),
                 [
                     {
                         "extAddress": "4000000000000000",
-                        "deviceLabel": "Garage HomePod",
+                        "deviceLabel": "Unknown Device",
                         "eui": "1234567890abcdef",
                         "rloc16": "0x4000",
                         "notes": {"source": "manual"},
-                        "lastUpdated": "2026-11-18T05:19:45Z",
                     },
                     {
                         "extAddress": "5000000000000000",
@@ -549,14 +445,12 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 ],
             )
 
-            num_added, added_entries, num_overridden, overridden_entries = merge_extaddr_files(
+            num_added, added_entries = merge_extaddr_files(
                 static_path,
                 topology_path,
             )
 
             self.assertEqual(num_added, 1)
-            self.assertEqual(num_overridden, 0)
-            self.assertEqual(overridden_entries, [])
             self.assertEqual(
                 added_entries[0],
                 {
@@ -565,7 +459,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 },
             )
 
-    def test_ignores_trel_scope_records_for_add_and_override(self) -> None:
+    def test_ignores_trel_scope_records(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             static_path = temp_path / "td-static-extaddr-device-label.json"
@@ -593,16 +487,13 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 ],
             )
 
-            num_added, added_entries, num_overridden, overridden_entries = merge_extaddr_files(
+            num_added, added_entries = merge_extaddr_files(
                 static_path,
                 topology_path,
-                merge_name_override=True,
             )
 
             self.assertEqual(num_added, 0)
             self.assertEqual(added_entries, [])
-            self.assertEqual(num_overridden, 0)
-            self.assertEqual(overridden_entries, [])
 
             updated_static = self._read_json(static_path)
             self.assertEqual(len(updated_static), 1)
@@ -664,7 +555,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
             self.assertEqual(backup.read_bytes(), b"old backup")
             source = Path(temp_dir) / "source.json"
             self._write_json(source, [{"extaddr": "0000000000000000", "name": "Other"}])
-            self.assertEqual(merge_extaddr_files(path, source), (0, [], 0, []))
+            self.assertEqual(merge_extaddr_files(path, source), (0, []))
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, mtime))
             self.assertEqual(backup.read_bytes(), b"old backup")
 
@@ -689,7 +580,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 rc = main(["--datadir", temp_dir, "--update-extaddr", "2222222222222222",
                            "--device-label", "Two", "--eui", "1234567890abcdef"])
             self.assertEqual(rc, 5)
-            self.assertIn("device-label --sync-eui", stderr.getvalue())
+            self.assertIn("duplicate eui 1234567890abcdef", stderr.getvalue())
 
             self._write_json(path, [
                 {"extaddr": "1111111111111111", "device_label": "One", "eui": "1234567890abcdef"},
@@ -719,7 +610,7 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "backup failed"):
                     upsert_device_label(path, "1111111111111111", "Four")
                 with self.assertRaisesRegex(OSError, "backup failed"):
-                    merge_extaddr_files(path, source, merge_name_override=True)
+                    merge_extaddr_files(path, source)
             self.assertEqual(path.read_bytes(), before_failure)
             self.assertEqual(backup.read_bytes(), backup_before_failure)
 
@@ -749,23 +640,24 @@ class MergeExtaddrFilesTests(unittest.TestCase):
                     "--device-label", "One", "--eui"]
             with redirect_stdout(StringIO()):
                 self.assertEqual(main(args + ["1234567890abcdef"]), 0)
-            for flag, eui in (("--yes", "1234567890abcde0"), ("--apply", "1234567890abcde1")):
-                with redirect_stderr(StringIO()):
-                    self.assertEqual(main(args + [eui]), 5)
-                with redirect_stdout(StringIO()):
-                    self.assertEqual(main(args + [eui, flag]), 0)
+            with redirect_stderr(StringIO()):
+                self.assertEqual(main(args + ["1234567890abcde0"]), 5)
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(args + ["1234567890abcde0", "--yes"]), 0)
 
-    def test_cli_alias_and_json_dispatch(self) -> None:
+    def test_cli_json_dispatch_and_removed_alias(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            for command, address in (("device-label", "1111111111111111"),
-                                     ("merge-extaddr", "2222222222222222")):
-                stdout = StringIO()
-                with redirect_stdout(stdout):
-                    rc = td_cli.main(["--datadir", temp_dir, command, "--update-extaddr",
-                                      address, "--device-label", "Name", "--eui64", "1234567890abcde" + address[0]])
-                self.assertEqual(rc, 0)
-                self.assertEqual(json.loads(stdout.getvalue())["extAddress"], address)
-            self.assertIn("device-label", td_cli.build_parser().format_help())
+            args = ["--update-extaddr", "1111111111111111", "--device-label", "Name", "--eui64", "1234567890abcde1"]
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                rc = td_cli.main(["--datadir", temp_dir, "device-label", *args])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(stdout.getvalue())["extAddress"], "1111111111111111")
+            before = (Path(temp_dir) / "td-static-extaddr-device-label.json").read_bytes()
+            args[1] = "2222222222222222"
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                td_cli.main(["--datadir", temp_dir, "merge-extaddr", *args])
+            self.assertEqual((Path(temp_dir) / "td-static-extaddr-device-label.json").read_bytes(), before)
 
     def test_process_writers_and_lock_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
