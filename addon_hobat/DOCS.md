@@ -62,12 +62,17 @@ Configuration tab, then restart the add-on:
 | `report` | Nightly runs only show what would change, in **System > Jobs**. |
 | `off` | Labels change only when you edit them. |
 
+Nightly runs use the same mode for the device roster, the list of devices you
+expect to be online. In `apply` mode a roster entry follows its device to a new
+address, and a device seen on two nights is added. Your own roster choices are
+kept. See [Keep the roster current](../doc/thread_network_health.md#keep-the-roster-current).
+
 This setting also controls dashboard loads when the scheduler is disabled. The
 add-on exports it as `TD_SCHEDULER_DEVICE_LABEL_MODE`.
 
 **Upgrading:** if the scheduler is enabled and this option is not set, nightly
-runs now save label changes. Set `report` or `off` before the next run to
-prevent that.
+runs now save label and roster changes. Set `report` or `off` before the next
+run to prevent that.
 
 Unless the mode is `off`, nightly runs also collect Thread Watch for its device
 names. If Thread Watch is not running, that step is skipped and the run does not
@@ -76,10 +81,6 @@ fail.
 Hobat keeps dated backups of the label map in `/data`. See
 [Device Labels](../README.md#device-labels) for how names are chosen and how to
 edit them.
-
-Before using `td_cli health process-dataset --init-roster-from-label-map`,
-review the label map. That command enrolls every row as an expected device, and
-automatic rows make the map larger.
 
 ## Web Interface
 

@@ -300,6 +300,68 @@ def test_thread_watch_is_collected_for_labels_and_may_be_absent(tmp_path, exit_c
     assert failed - {"thread-watch:probe"} == {"device-label:maintain"}
 
 
+_ROSTER = f"health roster --sync --network extpan:{_NETWORK} --json --summary"
+_ROSTER_ID = "health:roster-sync"
+
+
+@pytest.mark.parametrize("quick", [False, True])
+@pytest.mark.parametrize("mode,command", [("apply", f"{_ROSTER} --apply"), ("report", _ROSTER), ("off", None)])
+def test_roster_sync_follows_health_processing_in_every_mode(tmp_path, mode, command, quick):
+    fake = _Fake(tmp_path)
+    steps = fake.run(settings=replace(_SETTINGS, device_label_mode=mode), quick=quick)["steps"]
+    commands = [" ".join(args) for args in fake.argv]
+    assert commands[-3:] == [_FULL[-2], command, _PURGE] if command else commands[-2:] == list(_FULL[-2:])
+    assert (_ROSTER_ID in steps) == (command is not None)
+
+
+def test_roster_sync_runs_after_failed_processing_and_its_failure_keeps_maintenance(tmp_path):
+    settings = replace(_SETTINGS, device_label_mode="report")
+    failed_health = _Fake(tmp_path, outcomes={_FULL[-2]: RunnerResult(1)})
+    assert failed_health.run(settings=settings)["steps"][_ROSTER_ID]["status"] == "completed"
+
+    failed_sync = _Fake(tmp_path, outcomes={_ROSTER: RunnerResult(1)})
+    result = failed_sync.run(settings=settings, slot=_MONTHLY)
+    assert result["status"] == "error" and "roster_sync" not in result["steps"][_ROSTER_ID]
+    assert [" ".join(args) for args in failed_sync.argv[-2:]] == [_PURGE, _REPACK]
+    assert result["steps"]["health:purge"]["status"] == "completed"
+
+
+def test_roster_sync_reports_actual_cli_counts_nightly(tmp_path):
+    """A new install has nothing to sync; a device seen on two nights joins on the second."""
+    from td_health_observation_store import HOBAT_DATABASE_FILENAME
+    from td_health_sqlite import SQLiteHealthStore
+    from test_td_health_unified import MISSING, NETWORK, collection, process
+
+    fake = _Fake(tmp_path)
+    store = None
+
+    async def runner(args, *, timeout_s, run_cmd, on_line, **label_options):
+        if args[:2] == ["health", "process-dataset"] and store is not None:
+            process(tmp_path, "otbr_cli_unified", store)
+        if args[:2] == ["health", "roster"]:
+            return await run_scheduler_cli(
+                args, tmp_path, timeout_s=timeout_s, run_cmd=run_cmd,
+                on_line=on_line, on_process_started=None, on_process_ended=None,
+            )
+        return await fake.runner(args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=on_line)
+
+    def nightly():
+        return asyncio.run(run_workflow(**fake.kwargs(
+            settings=replace(_SETTINGS, ext_pan_id=NETWORK[7:], device_label_mode="apply"),
+            runner=runner, label_lock=asyncio.Lock(),
+        )))["steps"][_ROSTER_ID]
+
+    none = {"moved": 0, "enrolled": 0, "hints": 0}
+    first = nightly()
+    assert (first["status"], first["roster_sync"]) == ("completed", none)
+    assert not (tmp_path / HOBAT_DATABASE_FILENAME).exists()
+    store = SQLiteHealthStore(tmp_path / HOBAT_DATABASE_FILENAME)
+    for day, enrolled in ((1, 0), (2, 2), (3, 0)):
+        collection(tmp_path, "otbr_cli_unified", day, positive=True)
+        assert nightly()["roster_sync"]["enrolled"] == enrolled
+    assert MISSING in store.expected_device_ids(NETWORK)
+
+
 def _reconcile(records, summary, fake):
     by_event = lambda name: [record for _, record in records if record["event"] == name]
     start, = by_event("run_start")

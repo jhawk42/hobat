@@ -6,21 +6,23 @@ import hashlib
 import json
 import re
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Sequence
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Mapping
 
 from device_label import normalize_valid_device_label
+from td_health_manifest import load_health_manifest
 from td_health_observation_model import device_id_from_ext_address
+from td_health_roster import compatible_last_known_policy
 
 if TYPE_CHECKING:
     from td_health_sqlite import SQLiteHealthStore
 
 
 _NETWORK_ID = re.compile(r"^extpan:[0-9a-f]{16}$")
-_ROSTER_STATES = frozenset({
-    "expected", "intentionally-offline", "intermittent", "retired",
-})
+ROSTER_STATES = ("expected", "retired", "intentionally-offline", "intermittent")
+CONSIDER_RETIRING_AFTER = timedelta(days=30)
 
 
 class RosterMutationConflictError(RuntimeError):
@@ -46,14 +48,6 @@ class RosterDeviceMutation:
     reassessment: tuple[dict, ...] = ()
 
 
-@dataclass(frozen=True)
-class RosterImportResult:
-    network_id: str
-    imported: int
-    already_present: int
-    skipped: int
-
-
 def _validate_network_id(value: str) -> str:
     if not isinstance(value, str) or not _NETWORK_ID.fullmatch(value):
         raise ValueError("networkId must be a canonical extpan identifier")
@@ -70,7 +64,7 @@ def _validate_device_id(value: str) -> str:
 
 
 def _normalize_state(value: str | None) -> str | None:
-    if value is not None and value not in _ROSTER_STATES:
+    if value is not None and value not in ROSTER_STATES:
         raise ValueError(f"Unsupported roster state: {value}")
     return value
 
@@ -91,19 +85,53 @@ def set_cli_roster_device(
     label: str | None,
     state: str | None,
     label_supplied: bool,
+    reason: str | None = None,
 ) -> RosterDeviceMutation:
     network_id = _validate_network_id(network_id)
     device_id = _validate_device_id(device_id)
     state = _normalize_state(state)
     label = _normalize_label(label, supplied=label_supplied)
-    return _apply_changes(
-        store,
-        network_id=network_id,
-        changes=((device_id, label, label_supplied, state),),
-        origin="cli",
-        actor="cli",
-        insert_only=False,
-    )[0]
+    connection = store._connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute(
+            """SELECT label, roster_state, revision, updated_at, expected_since, reason,
+                      change_source
+               FROM expected_devices WHERE network_id=? AND device_id=?""",
+            (network_id, device_id),
+        ).fetchone()
+        next_state = state or (existing["roster_state"] if existing else "expected")
+        next_label = label if label_supplied else existing["label"] if existing else None
+        if reason is None and existing is not None and next_state == existing["roster_state"]:
+            reason = existing["reason"]
+        # Naming the state of an automatic entry makes it an operator choice.
+        claimed = existing is not None and state is not None and existing["change_source"] == "sync"
+        if existing is not None and not claimed and (next_state, next_label, reason) == (
+            existing["roster_state"], existing["label"], existing["reason"],
+        ):
+            revision_row = connection.execute(
+                "SELECT revision FROM network_roster_revisions WHERE network_id=?", (network_id,),
+            ).fetchone()
+            connection.rollback()
+            return RosterDeviceMutation(
+                network_id, device_id, False, next_state, next_label,
+                existing["revision"], int(revision_row["revision"]) if revision_row else 0,
+                existing["updated_at"], existing["expected_since"], None,
+            )
+        result = _write_change(
+            connection, network_id=network_id, device_id=device_id, existing=existing,
+            state=next_state, label=next_label, reason=reason,
+            now=datetime.now(timezone.utc).isoformat(), origin="cli", actor="cli",
+            evidence_basis="manual-cli",
+        )
+        result = replace(result, reassessment=tuple(store._reassess_network(connection, network_id)))
+        connection.commit()
+        return result
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def apply_browser_roster_action(
@@ -293,289 +321,224 @@ def apply_browser_roster_action(
         connection.close()
 
 
-def add_expected_devices_from_label_map(
-    store: SQLiteHealthStore,
-    *,
-    network_id: str,
-    devices: Sequence[tuple[str, str | None]],
-    skipped: int = 0,
-) -> RosterImportResult:
-    network_id = _validate_network_id(network_id)
-    prepared: list[tuple[str, str | None, bool, str | None]] = []
-    seen: set[str] = set()
-    for device_id, label in devices:
-        try:
-            canonical_id = _validate_device_id(device_id)
-            normalized_label = _normalize_label(label, supplied=label is not None)
-        except ValueError:
-            skipped += 1
-            continue
-        if canonical_id in seen:
-            skipped += 1
-            continue
-        seen.add(canonical_id)
-        prepared.append((canonical_id, normalized_label, label is not None, "expected"))
-
-    results = _apply_changes(
-        store,
-        network_id=network_id,
-        changes=tuple(prepared),
-        origin="import",
-        actor="label-map-import",
-        insert_only=True,
-        evidence_basis="label-map-import",
+def _write_change(
+    connection, *, network_id: str, device_id: str, existing: Mapping | None,
+    state: str, label: str | None, reason: str | None, now: str,
+    origin: str, actor: str, evidence_basis: str | None,
+) -> RosterDeviceMutation:
+    """Write one changed entry, its revisions and its history event."""
+    previous_state = existing["roster_state"] if existing else None
+    previous_label = existing["label"] if existing else None
+    previous_epoch = existing["expected_since"] if existing else None
+    if state != "expected":
+        epoch = None
+    else:
+        epoch = previous_epoch if previous_state == "expected" else now
+    if existing is None:
+        action = "enroll"
+    elif state != previous_state and label == previous_label:
+        action = "set-state"
+    elif state == previous_state and label != previous_label:
+        action = "set-label"
+    else:
+        action = "update"
+    revision_row = connection.execute(
+        "SELECT revision FROM network_roster_revisions WHERE network_id=?", (network_id,),
+    ).fetchone()
+    network_revision = (int(revision_row["revision"]) if revision_row else 0) + 1
+    device_revision = (int(existing["revision"]) if existing else 0) + 1
+    connection.execute(
+        """INSERT INTO network_roster_revisions(network_id, revision, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(network_id) DO UPDATE SET
+               revision=excluded.revision, updated_at=excluded.updated_at""",
+        (network_id, network_revision, now),
     )
-    imported = sum(result.changed for result in results)
-    return RosterImportResult(
-        network_id=network_id,
-        imported=imported,
-        already_present=len(results) - imported,
-        skipped=skipped,
+    connection.execute(
+        """INSERT INTO expected_devices
+           (network_id, device_id, label, roster_state, updated_at, revision,
+            reason, expected_since, change_source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(network_id, device_id) DO UPDATE SET
+               label=excluded.label, roster_state=excluded.roster_state,
+               updated_at=excluded.updated_at, revision=excluded.revision,
+               reason=excluded.reason, expected_since=excluded.expected_since,
+               change_source=excluded.change_source""",
+        (network_id, device_id, label, state, now, device_revision, reason, epoch, origin),
+    )
+    event_id = f"roster-event:{uuid.uuid4()}"
+    connection.execute(
+        """INSERT INTO roster_lifecycle_events
+           (event_id, network_id, device_id, action, from_state, to_state,
+            previous_label, new_label, previous_expected_since,
+            new_expected_since, reason, occurred_at, origin, actor, evidence_basis,
+            device_revision, network_revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (event_id, network_id, device_id, action, previous_state, state,
+         previous_label, label, previous_epoch, epoch, reason, now, origin, actor,
+         evidence_basis, device_revision, network_revision),
+    )
+    return RosterDeviceMutation(
+        network_id, device_id, True, state, label,
+        device_revision, network_revision, now, epoch, event_id,
     )
 
 
-def reconcile_previous_addresses(
-    store: SQLiteHealthStore,
-    *,
-    network_id: str,
-    dataset_id: str,
-    addresses: Sequence[tuple[str, str]],
-    dry_run: bool,
-) -> dict:
-    """Retire only still-expected predecessors in one network transaction."""
-    network_id = _validate_network_id(network_id)
-    pairs = [(_validate_device_id(old), _validate_device_id(primary))
-             for old, primary in addresses]
-    if len({old for old, _ in pairs}) != len(pairs) or any(
-        old == primary for old, primary in pairs
+def _instant(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _last_seen(connection, network_id: str) -> dict[str, str]:
+    """Return when each device was last seen, omitting devices with no reliable time."""
+    policy = load_health_manifest().roster_policy
+    seen = {
+        row["device_id"]: row["observed_at"] for row in connection.execute(
+            """SELECT device_id, MAX(observed_at) AS observed_at
+               FROM device_samples JOIN observations USING (observation_id)
+               WHERE network_id=? GROUP BY device_id""",
+            (network_id,),
+        )
+    }
+    for row in connection.execute(
+        """SELECT * FROM device_last_known WHERE network_id=? AND field_key='extAddress'
+             AND source_observed_at IS NOT NULL""",
+        (network_id,),
     ):
-        raise ValueError("Ambiguous previous address ownership")
-    connection = store._connect() if dry_run else store._connect_existing_write()
-    items = []
-    try:
-        connection.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
-        current_assessment = connection.execute(
-            """SELECT a.observation_id
-               FROM current_assessments c JOIN assessments a USING (assessment_id)
-               WHERE c.network_id=? AND c.dataset_id=?""",
-            (network_id, dataset_id),
-        ).fetchone()
-        observed = set()
-        if current_assessment is not None:
-            observed = {row["device_id"] for row in connection.execute(
-                "SELECT device_id FROM device_samples WHERE observation_id=?",
-                (current_assessment["observation_id"],),
-            )}
-        for device_id, primary in pairs:
-            row = connection.execute(
-                """SELECT label, roster_state, revision, expected_since
-                   FROM expected_devices WHERE network_id=? AND device_id=?""",
-                (network_id, device_id),
-            ).fetchone()
-            state = row["roster_state"] if row else None
-            replacement = connection.execute(
-                "SELECT roster_state FROM expected_devices WHERE network_id=? AND device_id=?",
-                (network_id, primary),
-            ).fetchone()
-            primary_state = replacement["roster_state"] if replacement else None
-            if state != "expected":
-                skip_reason = "predecessor-not-expected"
-            elif primary_state != "expected":
-                skip_reason = "replacement-not-expected"
-            elif current_assessment is None:
-                skip_reason = "no-current-assessment"
-            elif device_id in observed:
-                skip_reason = "predecessor-observed"
-            else:
-                skip_reason = None
-            item = {"deviceId": device_id, "primaryDeviceId": primary,
-                    "rosterState": state, "primaryRosterState": primary_state,
-                    "action": "retire" if skip_reason is None else "skip"}
-            if skip_reason is not None:
-                item["skipReason"] = skip_reason
-            items.append(item)
-            if dry_run or skip_reason is not None:
-                continue
-            now = datetime.now(timezone.utc).isoformat()
-            current = connection.execute(
-                "SELECT revision FROM network_roster_revisions WHERE network_id=?",
-                (network_id,),
-            ).fetchone()
-            network_revision = (int(current["revision"]) if current else 0) + 1
-            device_revision = int(row["revision"]) + 1
-            reason = f"Superseded by {primary}"
-            connection.execute(
-                """INSERT INTO network_roster_revisions(network_id, revision, updated_at)
-                   VALUES (?, ?, ?) ON CONFLICT(network_id) DO UPDATE SET
-                   revision=excluded.revision, updated_at=excluded.updated_at""",
-                (network_id, network_revision, now),
-            )
-            connection.execute(
-                """UPDATE expected_devices SET roster_state='retired', updated_at=?,
-                   revision=?, reason=?, expected_since=NULL, change_source='import'
-                   WHERE network_id=? AND device_id=?""",
-                (now, device_revision, reason, network_id, device_id),
-            )
-            connection.execute(
-                """INSERT INTO roster_lifecycle_events
-                   (event_id, network_id, device_id, action, from_state, to_state,
-                    previous_label, new_label, previous_expected_since, new_expected_since,
-                    reason, occurred_at, origin, actor, evidence_basis, device_revision,
-                    network_revision)
-                   VALUES (?, ?, ?, 'set-state', 'expected', 'retired', ?, ?, ?, NULL,
-                           ?, ?, 'import', 'label-map-reconcile', 'label-map-history', ?, ?)""",
-                (f"roster-event:{uuid.uuid4()}", network_id, device_id, row["label"],
-                 row["label"], row["expected_since"], reason, now,
-                 device_revision, network_revision),
-            )
-        reassessment = []
-        if not dry_run and any(item["action"] == "retire" for item in items):
-            reassessment = store._reassess_network(
-                connection, network_id, dataset_id=dataset_id,
-            )
-        if dry_run:
-            connection.rollback()
-        else:
-            connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-    return {"networkId": network_id, "dryRun": dry_run, "items": items,
-            "retired": sum(item["action"] == "retire" for item in items),
-            "reassessment": reassessment}
+        # Rows written under another roster policy are no longer updated.
+        if not compatible_last_known_policy(
+            policy, row["roster_policy_digest"], "extAddress", row["source_file"], row["source_rank"],
+        ):
+            continue
+        times = [row["source_observed_at"], seen.get(row["device_id"])]
+        seen[row["device_id"]] = max(filter(None, times), key=_instant)
+    return seen
 
 
-def _apply_changes(
+def sync_roster(
     store: SQLiteHealthStore,
     *,
     network_id: str,
-    changes: Sequence[tuple[str, str | None, bool, str | None]],
-    origin: str,
-    actor: str,
-    insert_only: bool,
-    evidence_basis: str | None = None,
-) -> list[RosterDeviceMutation]:
+    previous_addresses: Mapping[str, str],
+    labels: Mapping[str, str],
+    apply: bool,
+) -> dict:
+    """Follow address changes and enroll new devices without overriding operator choices.
+
+    Both mappings are keyed by bare extended address and come from the label map.
+    """
+    network_id = _validate_network_id(network_id)
+    previous = {
+        _validate_device_id(f"extaddr:{old}"): _validate_device_id(f"extaddr:{new}")
+        for old, new in previous_addresses.items()
+    }
     connection = store._connect()
-    results: list[RosterDeviceMutation] = []
     try:
-        connection.execute("BEGIN IMMEDIATE")
-        for device_id, requested_label, label_supplied, requested_state in changes:
-            existing = connection.execute(
-                """SELECT label, roster_state, revision, updated_at, expected_since
-                   FROM expected_devices WHERE network_id=? AND device_id=?""",
-                (network_id, device_id),
-            ).fetchone()
-            if existing is not None and insert_only:
-                revision = connection.execute(
-                    "SELECT revision FROM network_roster_revisions WHERE network_id=?",
-                    (network_id,),
-                ).fetchone()
-                results.append(RosterDeviceMutation(
-                    network_id, device_id, False, existing["roster_state"],
-                    existing["label"], existing["revision"],
-                    int(revision["revision"]) if revision else 0,
-                    existing["updated_at"], existing["expected_since"], None,
-                ))
-                continue
-
-            now = datetime.now(timezone.utc).isoformat()
-            previous_state = existing["roster_state"] if existing else None
-            previous_label = existing["label"] if existing else None
-            previous_epoch = existing["expected_since"] if existing else None
-            next_state = (
-                requested_state if requested_state is not None
-                else previous_state or "expected"
-            )
-            next_label = requested_label if label_supplied else previous_label
-            if existing is None:
-                next_epoch = now if next_state == "expected" else None
-            elif next_state == "expected" and previous_state != "expected":
-                next_epoch = now
-            elif next_state == "expected":
-                next_epoch = previous_epoch
-            else:
-                next_epoch = None
-
-            changed = (
-                existing is None
-                or next_state != previous_state
-                or next_label != previous_label
-            )
-            if not changed:
-                revision_row = connection.execute(
-                    "SELECT revision FROM network_roster_revisions WHERE network_id=?",
-                    (network_id,),
-                ).fetchone()
-                results.append(RosterDeviceMutation(
-                    network_id, device_id, False, next_state, next_label,
-                    existing["revision"], int(revision_row["revision"]) if revision_row else 0,
-                    existing["updated_at"], previous_epoch, None,
-                ))
-                continue
-
-            device_revision = (int(existing["revision"]) if existing else 0) + 1
-            revision_row = connection.execute(
-                "SELECT revision FROM network_roster_revisions WHERE network_id=?",
+        connection.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+        now = datetime.now(timezone.utc)
+        stored = {
+            row["device_id"]: dict(row) for row in connection.execute(
+                """SELECT device_id, label, roster_state, revision, updated_at,
+                          expected_since, reason, change_source
+                   FROM expected_devices WHERE network_id=?""",
                 (network_id,),
-            ).fetchone()
-            network_revision = (int(revision_row["revision"]) if revision_row else 0) + 1
-            connection.execute(
-                """INSERT INTO network_roster_revisions(network_id, revision, updated_at)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT(network_id) DO UPDATE SET
-                       revision=excluded.revision, updated_at=excluded.updated_at""",
-                (network_id, network_revision, now),
             )
-            connection.execute(
-                """INSERT INTO expected_devices
-                   (network_id, device_id, label, roster_state, updated_at, revision,
-                    reason, expected_since, change_source)
-                   VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
-                   ON CONFLICT(network_id, device_id) DO UPDATE SET
-                       label=excluded.label, roster_state=excluded.roster_state,
-                       updated_at=excluded.updated_at, revision=excluded.revision,
-                       reason=excluded.reason, expected_since=excluded.expected_since,
-                       change_source=excluded.change_source""",
-                (network_id, device_id, next_label, next_state, now, device_revision,
-                 next_epoch, origin),
-            )
-            event_id = f"roster-event:{uuid.uuid4()}"
-            if existing is None:
-                action = "enroll"
-            elif next_state != previous_state and next_label != previous_label:
-                action = "update"
-            elif next_state != previous_state:
-                action = "set-state"
+        }
+        roster = {device_id: dict(row) for device_id, row in stored.items()}
+        actions: list[dict] = []
+        changes: list[dict] = []
+
+        def change(device_id, state, label, reason, basis):
+            changes.append(dict(device_id=device_id, state=state, label=label,
+                                reason=reason, evidence_basis=basis))
+            roster[device_id] = dict(device_id=device_id, label=label, roster_state=state,
+                                     change_source="sync", reason=reason)
+
+        def name(device_id):
+            entry = roster.get(device_id)
+            return labels.get(device_id.removeprefix("extaddr:")) or (entry["label"] if entry else None)
+
+        active = defaultdict(list)
+        for old, new in previous.items():
+            if old in stored and stored[old]["roster_state"] != "retired":
+                active[new].append(stored[old])
+        for new, entries in sorted(active.items()):
+            source = max(entries, key=lambda row: (_instant(row["updated_at"]), row["device_id"]))
+            target = stored.get(new)
+            if target is None:
+                result = "added"
+            elif target["change_source"] != "sync":
+                result = "operator-entry-kept"
             else:
-                action = "set-label"
-            connection.execute(
-                """INSERT INTO roster_lifecycle_events
-                   (event_id, network_id, device_id, action, from_state, to_state,
-                    previous_label, new_label, previous_expected_since,
-                    new_expected_since, occurred_at, origin, actor, evidence_basis,
-                    device_revision, network_revision)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (event_id, network_id, device_id, action, previous_state, next_state,
-                 previous_label, next_label, previous_epoch, next_epoch, now,
-                 origin, actor, evidence_basis or ("manual-cli" if origin == "cli" else None),
-                 device_revision, network_revision),
-            )
-            results.append(RosterDeviceMutation(
-                network_id, device_id, True, next_state, next_label,
-                device_revision, network_revision, now, next_epoch, event_id,
-            ))
-        if any(result.changed for result in results):
-            revisions = tuple(store._reassess_network(connection, network_id))
-            results = [
-                replace(result, reassessment=revisions) if result.changed else result
-                for result in results
-            ]
-        connection.commit()
-        return results
+                carried = [target[key] == source[key] for key in ("roster_state", "reason")]
+                result = "unchanged" if all(carried) else "updated"
+            if result in ("added", "updated"):
+                change(new, source["roster_state"], target["label"] if target else source["label"],
+                       source["reason"], "label-map-history")
+            for entry in entries:
+                change(entry["device_id"], "retired", entry["label"], f"Moved to {new}",
+                       "label-map-history")
+            actions.append({
+                "action": "move", "deviceId": new, "result": result,
+                "previousDeviceIds": sorted(entry["device_id"] for entry in entries),
+                "label": name(new), "rosterState": roster[new]["roster_state"],
+                "reason": roster[new]["reason"],
+            })
+
+        collections = store._complete_otbr_collections(connection, network_id)
+        seen_twice = frozenset().union(*(
+            newest[0] & newest[1] for newest in collections.values() if len(newest) > 1
+        ))
+        for device_id in sorted(seen_twice - roster.keys() - previous.keys()):
+            try:
+                _validate_device_id(device_id)
+            except ValueError:
+                continue
+            change(device_id, "expected", labels.get(device_id.removeprefix("extaddr:")),
+                   "Seen in two complete OTBR collections", "complete-otbr-collections")
+            actions.append({
+                "action": "enroll", "deviceId": device_id, "label": name(device_id),
+                "rosterState": "expected", "reason": roster[device_id]["reason"],
+            })
+
+        last_seen = _last_seen(connection, network_id)
+        newest_seen = frozenset().union(*(newest[0] for newest in collections.values() if newest))
+        hints = []
+        for device_id, entry in sorted(roster.items()):
+            seen = last_seen.get(device_id)
+            if entry["roster_state"] == "retired":
+                followed = entry["change_source"] == "sync" and device_id in previous
+                hint = "retired-but-online" if device_id in newest_seen and not followed else None
+            elif entry["roster_state"] == "expected" and seen is not None:
+                hint = "consider-retiring" if now - _instant(seen) > CONSIDER_RETIRING_AFTER else None
+            else:
+                hint = None
+            if hint is not None:
+                hints.append({"hint": hint, "deviceId": device_id, "label": name(device_id),
+                              "lastSeenAt": seen})
+
+        reassessment = []
+        if apply and changes:
+            for item in changes:
+                _write_change(
+                    connection, network_id=network_id, existing=stored.get(item["device_id"]),
+                    now=now.isoformat(), origin="sync", actor="roster-sync", **item,
+                )
+            reassessment = store._reassess_network(connection, network_id)
+            connection.commit()
+        else:
+            connection.rollback()
     except Exception:
         connection.rollback()
         raise
     finally:
         connection.close()
+    return {
+        "networkId": network_id,
+        "counts": {
+            "moved": sum(item["action"] == "move" for item in actions),
+            "enrolled": sum(item["action"] == "enroll" for item in actions),
+            "hints": len(hints),
+        },
+        "actions": actions, "hints": hints, "reassessment": reassessment,
+    }

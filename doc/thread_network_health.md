@@ -724,34 +724,52 @@ The evaluator reports these device states and related device findings:
   `missing` or `offline`; prior absence history is not itself reported as a
   current device finding.
 
-Expected devices are never enrolled automatically. Import valid `extAddress`
-entries from the static label map explicitly:
+### Keep the roster current
+
+The label map says who a device is. The roster says what you expect of it. Sync
+keeps the roster in step with the network:
 
 ```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
-  --dataset otbr_cli_unified --init-roster-from-label-map
+PYTHONPATH=src python3 -m td_cli --datadir ./data health roster --sync          # Preview
+PYTHONPATH=src python3 -m td_cli --datadir ./data health roster --sync --apply  # Save
 ```
 
-This enrolls every row in the map. Review the map first, because
-[automatic label updates](help_td_cli.md#device-label) add rows for devices they
-find. Label updates themselves never enroll or retire a device.
+It uses stored data and starts no collection. Unless
+[`TD_SCHEDULER_DEVICE_LABEL_MODE`](help_env_vars.md) is `off`, the nightly run
+does this just after health processing.
 
-For an existing roster, preview retirement of addresses the operator map
-lists under `previousExtAddresses`:
+**Address changes.** The label map lists a device's old addresses under
+`previousExtAddresses`. If an old address is on the roster and not Retired, its
+state and reason move to the new address. The old address is then Retired with
+the reason `Moved to extaddr:<new>`. If you already set a state for the new
+address, that state is kept.
 
-```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
-  --dataset otbr_cli_unified --reconcile-roster-from-label-map --dry-run --json
-```
+**New devices.** A device is enrolled as Expected when it appears in both of
+the two newest complete observations from the same OTBR source, CLI or REST.
+Previous addresses, and addresses already on the roster in any state, are
+skipped. Devices seen only by HA Matter, MeshCoP, Thread Watch, Eve, or the
+multi-source dataset are not enrolled, and neither are label-map rows by
+themselves.
 
-Omit `--dry-run` to confirm interactively, or replace it with `--apply`
-(alias `--yes`) to apply without prompting. This affects only addresses
-still `expected` in the selected dataset's network whose replacement is
-also `expected`. The selected dataset must have a current assessment;
-addresses observed in that assessment are skipped. The preview reports
-skip reasons. Review all proposed retirements: absence from the current
-assessment is not proof of succession or of complete coverage. Reconciliation
-keeps historical observations and records the new primary in the retirement event.
+**Your choices.** Sync never changes a state you set, except to move it to the
+device's new address. It never retires a device just because it is absent. To
+stop watching a guest or test device, retire it once; sync will not enroll that
+address again.
+
+**Hints.** Sync reports, but does not act on:
+
+- a device you retired that is in the newest complete observation; and
+- an Expected device last seen more than 30 days ago. There is no hint when
+  Hobat has no reliable last-seen time.
+
+All changes are saved together with updated assessments for every current
+dataset in the network, or not at all. If the current assessments are too old
+to update, sync saves nothing and asks you to process health first.
+
+A device that never reports an EUI cannot be followed when its address changes.
+Its old address becomes Offline until you retire it.
+
+### Missing and Offline
 
 An expected device absent from one complete observation is missing with Moderate
 status when absence history is available and no same-collection positive evidence
@@ -773,15 +791,15 @@ ratings during replay and roster-only reassessment. Process the cached dataset
 again to produce a new assessment with the updated grading; this does not
 require live collection or alter historical assessments.
 
-List or update one network's roster from the CLI:
+List the roster, or set the state of one device:
 
 ```bash
-PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
-  --dataset otbr_cli_unified --roster-list
-PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
-  --dataset otbr_cli_unified --roster-device 0011223344556677 \
-  --roster-label "Office Router" --roster-state expected
+PYTHONPATH=src python3 -m td_cli --datadir ./data health roster
+PYTHONPATH=src python3 -m td_cli --datadir ./data health roster \
+  --device 0011223344556677 --state retired --reason "Replaced"
 ```
+
+Change names with [`device-label`](help_td_cli.md#device-label).
 
 Supported roster states are:
 
@@ -1073,6 +1091,13 @@ identity from labels, EUI-64, RLOC16, or IPv6 addresses. Read-only
 devices; `GET /api/health/roster/extaddr:...?network=extpan:...` shows each
 approved field, including absent and stale fields. Health Insights shows the
 same projection under Observed devices.
+
+The roster, findings, and comparisons show the same device name: the label
+map's name first, then the label stored in the roster, then the observed name.
+Addresses that the label map lists for one device are not shown as identity
+conflicts or duplicate labels. In a pinned assessment, a previous address is
+left out of the roster list unless that assessment observed it; device details
+list previous addresses. These are display rules and change no stored data.
 
 Pinned roster list rows add a `fields` map for the table facts
 `extAddress`, `rloc16`, `eui`, `omrIpv6Address`, `isBorderRouter`, `isRouter`,

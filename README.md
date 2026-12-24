@@ -231,8 +231,9 @@ snapshots. Remove `--dry-run` to atomically store the observation and assessment
 in the Hobat-wide `hobat_v1.db`; add `--json` for machine-readable output. Use `--dataset all`
 to process every active browser dataset marked `healthEligible: true`; the shared
 manifest is kept in lockstep with that registry contract. Offline assessment
-requires an explicitly imported expected-device roster and two distinct complete
-observations. See [Thread Network Health](doc/thread_network_health.md).
+requires a roster of expected devices and two distinct complete observations.
+Hobat can [keep the roster current](doc/thread_network_health.md#keep-the-roster-current)
+for you. See [Thread Network Health](doc/thread_network_health.md).
 `health migrate-history` is an explicit, backup-first maintenance operation for
 replaying supported retained history; it does not collect data or infer missing
 historical context from current snapshots. It resolves source contracts from a
@@ -317,14 +318,16 @@ Set these variables for `td_webserver` directly or in the Compose service's
 | `TD_SCHEDULER_ENABLED` | Off by default; set `1` to enable. |
 | `TD_SCHEDULER_START_TIME` | Local 24-hour `HH:MM`; defaults to `04:25`. |
 | `TD_SCHEDULER_KEEP_DAYS` | Optional positive override for nightly and System purge; otherwise 10. |
-| `TD_SCHEDULER_DEVICE_LABEL_MODE` | `apply` (default) saves label updates, `report` only previews them, and `off` skips them. Uses cached files only. Also controls whether loading the dashboard can update labels, even when the timer is off. |
+| `TD_SCHEDULER_DEVICE_LABEL_MODE` | `apply` (default) saves label updates, `report` only previews them, and `off` skips them. Uses cached files only. The nightly run also uses this mode for the [device roster](doc/thread_network_health.md#keep-the-roster-current). Also controls whether loading the dashboard can update labels, even when the timer is off. |
 | `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` | Oldest device sighting that label updates use; 86400 (24 hours) by default. |
 | `TD_EXT_PAN_ID` | Required when enabled; the target network's Extended PAN ID. |
 | `TZ` | Normal process timezone, e.g. `America/New_York`; verify the status zone, offset and next local/UTC slot before relying on the schedule. Restart after changing it. |
 
-**Upgrading:** label updates used to be off by default. If the scheduler is
-enabled and you have not set a mode, nightly runs now save label changes.
-Set `TD_SCHEDULER_DEVICE_LABEL_MODE` to `report` or `off` to prevent that.
+**Upgrading:** label updates used to be off by default, and the roster was
+changed only by hand. If the scheduler is enabled and you have not set a mode,
+nightly runs now save label changes, move roster entries to a device's new
+address, and enroll new devices. Set `TD_SCHEDULER_DEVICE_LABEL_MODE` to
+`report` or `off` to prevent that.
 
 Nightly and quick runs update [device labels](#device-labels) just before
 `merge-dataset`, which uses the saved map to fill missing labels but keeps
@@ -333,13 +336,14 @@ raw collector labels. Unless the mode is `off`, the run also probes and
 collects Thread Watch; if that service is absent, the run skips it and does
 not fail.
 
-Check the counts, conflicts, and skipped sources in **System → Jobs**. A failed
-label update does not stop the later steps. If the job reports
+Check the label and roster counts, conflicts, and skipped sources in
+**System → Jobs**. A failed label update does not stop the later steps. If the job reports
 `commit-unknown`, inspect the map before retrying; an updated backup does not
 prove that the map was saved.
 
 The timer runs the full source workflow, then cache-only Unified and health
-processing, then permanently purges expired health records if health succeeds.
+processing, then the roster sync. It then permanently purges expired health
+records if health processing succeeded, even if the roster sync failed.
 On the second Sunday of the month it repacks only after successful purge.
 It skips missed or busy slots, does not retry failures, runs a repeated DST
 wall time once, and skips nonexistent wall times. Pause is runtime-only and
@@ -446,10 +450,8 @@ the map as it was before the first save of each UTC day, as
 `td-static-extaddr-device-label.json.bak-YYYY-MM-DD`, for the newest five such
 days. If nothing changes, no file is written.
 
-Label updates never change the health roster. However,
-`health process-dataset --init-roster-from-label-map` enrolls every row in the
-map as an expected device. Review the map first, because automatic rows make it
-larger.
+Label updates never change the health roster. A separate nightly step uses the
+map to [keep the roster current](doc/thread_network_health.md#keep-the-roster-current).
 
 When looking up a label, current addresses take precedence over previous
 addresses.

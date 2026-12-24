@@ -11,14 +11,17 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import cmp_to_key
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from extaddr_device_label_map import load_extaddr_device_label_map
+from td_device_label_maintenance import read_address_owners
 from td_health_comparison import (
     COMPARISON_VERSION, ComparisonPolicy, ComparisonItem, comparison_id, ordered_reasons,
 )
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME
-from td_health_manifest import ROSTER_FIELDS, RETIRED_HEALTH_RESULT_DATASET_IDS, load_health_manifest
+from td_health_manifest import (
+    ROSTER_FIELDS, RETIRED_HEALTH_RESULT_DATASET_IDS, RosterPolicy, load_health_manifest,
+)
 from td_health_roster import compatible_last_known_policy
 from td_dataset_catalog import RETIRED_HEALTH_DATASET_IDS
 from td_health_observation_store import (
@@ -184,6 +187,14 @@ class TDHealthReadService:
             if isinstance(ext_address, str) and isinstance(label, str)
         }
 
+    def _previous_devices(self) -> dict[str, str]:
+        """Map each previous address of a device to its current one, as device IDs."""
+        try:
+            previous, _ = read_address_owners(self.data_dir)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return {}
+        return {f"extaddr:{old}": f"extaddr:{new}" for old, new in previous.items()}
+
     @staticmethod
     def _display_name(device_id: str, labels: dict[str, str]) -> str:
         ext_address = device_id.removeprefix("extaddr:").lower()
@@ -230,11 +241,12 @@ class TDHealthReadService:
         ))
         if not requested:
             return {}
-        labels = self._labels()
+        labels, previous = self._labels(), self._previous_devices()
         roster_rows = self.store.roster_device_rows(
             network_id=network_id, device_ids=requested,
         )
         now = datetime.now(timezone.utc)
+        policy = load_health_manifest().roster_policy
         devices = []
         for device_id in requested:
             row = roster_rows.get(device_id, {
@@ -242,10 +254,10 @@ class TDHealthReadService:
                 "expectedLabel": None,
             })
             devices.append(self._roster_projection(
-                row, now=now, labels=labels, detailed=False,
+                row, now=now, labels=labels, detailed=False, policy=policy,
             ))
         self._disambiguate_roster_labels(
-            devices, network_id=network_id, now=now, labels=labels,
+            devices, network_id=network_id, now=now, labels=labels, previous=previous,
         )
         return {
             device["deviceId"]: device["displayLabel"]
@@ -362,9 +374,11 @@ class TDHealthReadService:
         items.sort(key=key, reverse=direction == "descending")
 
     def _roster_projection(self, data: dict, *, now: datetime, labels: dict[str, str],
-                           detailed: bool) -> dict[str, Any]:
-        policy = load_health_manifest().roster_policy
+                           detailed: bool, policy: RosterPolicy,
+                           previous: dict[str, str] | None = None) -> dict[str, Any]:
         device_id = data["deviceId"]
+        previous = previous or {}
+        owner = previous.get(device_id, device_id)
         fields: dict[str, dict] = {}
         for row in data["fields"]:
             field = row["field_key"]
@@ -389,6 +403,9 @@ class TDHealthReadService:
                 "observationId": row["observation_id"], "conflictState": row["conflict_state"],
             }
         for conflict in data["conflicts"]:
+            other_id = conflict["other_device_id"]
+            if previous.get(other_id, other_id) == owner:
+                continue
             field = conflict["field_key"]
             item = fields.get(field)
             if not item or item["freshness"] != "fresh" or item["value"] != _decode_json(conflict["value_json"], field="alias value"):
@@ -402,14 +419,14 @@ class TDHealthReadService:
             if expiry is not None and other_age > expiry:
                 continue
             item["conflictState"] = "alias-collision"
-            item["otherDeviceId"] = conflict["other_device_id"]
+            item["otherDeviceId"] = other_id
         ext_address = device_id.removeprefix("extaddr:")
         static_label = labels.get(ext_address)
         observed = fields.get("deviceLabel")
-        if data["expectedLabel"]:
-            label, origin = data["expectedLabel"], "expected"
-        elif static_label:
+        if static_label:
             label, origin = static_label, "static"
+        elif data["expectedLabel"]:
+            label, origin = data["expectedLabel"], "expected"
         elif observed and observed["freshness"] == "fresh" and observed["conflictState"] == "none":
             label, origin = observed["value"], "observed"
         else:
@@ -453,38 +470,38 @@ class TDHealthReadService:
         return result
 
     def _disambiguate_roster_labels(self, devices: list[dict], *, network_id: str,
-                                    now: datetime, labels: dict[str, str]) -> None:
-        for label in {device["displayLabel"] for device in devices if device["labelOrigin"] != "fallback"}:
-            targets = {device["deviceId"] for device in devices if device["displayLabel"] == label}
-            collision = len(targets) > 1
-            if not collision:
-                static_ids = (f"extaddr:{address}" for address, value in labels.items() if value == label)
-                for device_id in static_ids:
-                    if device_id in targets:
-                        continue
-                    row = self.store.roster_device_row(network_id=network_id, device_id=device_id)
-                    if row and self._roster_projection(row, now=now, labels=labels, detailed=False)["displayLabel"] == label:
-                        collision = True
-                        break
-            offset = 0
-            while not collision:
-                candidates = self.store.roster_label_candidates(
-                    network_id=network_id, label=label, limit=100, offset=offset,
-                )
-                for row in candidates:
-                    if row["deviceId"] not in targets and row["fields"] and self._roster_projection(
-                        row, now=now, labels=labels, detailed=False,
-                    )["displayLabel"] == label:
-                        collision = True
-                        break
-                if len(candidates) < 100:
-                    break
-                offset += len(candidates)
-            if collision:
-                for device in devices:
-                    if device["displayLabel"] == label:
-                        device["displayLabel"] = f"{label} · {device['deviceId'][-8:]} (duplicate label)"
-                        device["labelAmbiguity"] = "duplicate label"
+                                    now: datetime, labels: dict[str, str],
+                                    previous: dict[str, str]) -> None:
+        policy = load_health_manifest().roster_policy
+        # Addresses of one device share its name without being duplicates.
+        users: dict[str, set[str]] = {}
+
+        def add(device: dict) -> None:
+            if device["labelOrigin"] != "fallback":
+                device_id = device["deviceId"]
+                users.setdefault(device["displayLabel"], set()).add(previous.get(device_id, device_id))
+
+        for device in devices:
+            add(device)
+        shown = {device["deviceId"] for device in devices}
+        others = {f"extaddr:{address}" for address, label in labels.items() if label in users}
+        others |= self.store.roster_label_device_ids(network_id=network_id, labels=set(users))
+        others -= shown
+        rows = self.store.roster_device_rows(
+            network_id=network_id, device_ids=sorted(others),
+        ) if others else {}
+        for row in rows.values():
+            if row["fields"] or row["rosterState"] != "untracked" or row["lastEndpointPresenceAt"]:
+                add(self._roster_projection(row, now=now, labels=labels, detailed=False, policy=policy))
+        self._mark_duplicate_labels(devices, users)
+
+    @staticmethod
+    def _mark_duplicate_labels(devices: list[dict], users: dict[str, set[str]]) -> None:
+        for device in devices:
+            label = device["displayLabel"]
+            if len(users.get(label, ())) > 1:
+                device["displayLabel"] = f"{label} · {device['deviceId'][-8:]} (duplicate label)"
+                device["labelAmbiguity"] = "duplicate label"
 
     def roster(self, *, network_id: str, limit: int = DEFAULT_TABLE_PAGE_SIZE,
                offset: int = 0, read_time: datetime | None = None,
@@ -502,15 +519,16 @@ class TDHealthReadService:
             raise ValueError("Invalid roster filter or sort")
         self._require_roster_schema()
         now = read_time or datetime.now(timezone.utc)
+        policy = load_health_manifest().roster_policy
         if assessment_id is not None:
             assessment, rows, findings = self.store.roster_snapshot(
                 network_id=network_id, assessment_id=assessment_id,
             )
             if assessment is None:
                 raise ValueError("Assessment not found")
-            labels = self._labels()
-            devices = [self._roster_projection(row, now=now, labels=labels, detailed=False)
-                       for row in rows]
+            labels, previous = self._labels(), self._previous_devices()
+            devices = [self._roster_projection(row, now=now, labels=labels, detailed=False,
+                                               policy=policy, previous=previous) for row in rows]
             by_id = {device["deviceId"]: device for device in devices}
             for row in rows:
                 by_id[row["deviceId"]]["presenceState"] = (
@@ -521,15 +539,15 @@ class TDHealthReadService:
                 for device_id in _decode_json(finding["device_ids_json"], field="presence IDs"):
                     if device_id in by_id and by_id[device_id]["presenceState"] != "observed":
                         by_id[device_id]["presenceState"] = state
-            collisions: dict[str, int] = {}
+            owners: dict[str, set[str]] = {}
             for device in devices:
                 if device["labelOrigin"] != "fallback":
-                    collisions[device["displayLabel"]] = collisions.get(device["displayLabel"], 0) + 1
-            for device in devices:
-                label = device["displayLabel"]
-                if collisions.get(label, 0) > 1:
-                    device["displayLabel"] = f"{label} · {device['deviceId'][-8:]} (duplicate label)"
-                    device["labelAmbiguity"] = "duplicate label"
+                    owners.setdefault(device["displayLabel"], set()).add(
+                        previous.get(device["deviceId"], device["deviceId"]))
+            self._mark_duplicate_labels(devices, owners)
+            hidden = {row["deviceId"] for row in rows
+                      if not row["observed"] and row["deviceId"] in previous}
+            devices = [device for device in devices if device["deviceId"] not in hidden]
             total = len(devices)
             active_expected = sum(device["rosterState"] == "expected" for device in devices)
             search = q.strip().casefold()
@@ -599,9 +617,11 @@ class TDHealthReadService:
                     "sort": {"column": sort, "direction": direction},
                     "devices": devices[offset:offset + limit]}
         rows, total = self.store.roster_rows(network_id=network_id, limit=limit, offset=offset)
-        labels = self._labels()
-        devices = [self._roster_projection(row, now=now, labels=labels, detailed=False) for row in rows]
-        self._disambiguate_roster_labels(devices, network_id=network_id, now=now, labels=labels)
+        labels, previous = self._labels(), self._previous_devices()
+        devices = [self._roster_projection(row, now=now, labels=labels, detailed=False,
+                                           policy=policy, previous=previous) for row in rows]
+        self._disambiguate_roster_labels(devices, network_id=network_id, now=now, labels=labels,
+                                         previous=previous)
         return {"schemaVersion": 1, "total": total, "limit": limit, "offset": offset,
             "devices": devices}
 
@@ -620,14 +640,17 @@ class TDHealthReadService:
         if not row:
             return None
         now = read_time or datetime.now(timezone.utc)
-        labels = self._labels()
-        device = self._roster_projection(row, now=now, labels=labels, detailed=True)
+        labels, previous = self._labels(), self._previous_devices()
+        device = self._roster_projection(row, now=now, labels=labels, detailed=True, previous=previous,
+                                         policy=load_health_manifest().roster_policy)
         proposed_label = (
             device["displayLabel"]
             if device["labelOrigin"] in ("expected", "observed", "static")
             else f"found-{device_id.removeprefix('extaddr:')}"
         )
         device.update({
+            "currentDeviceId": previous.get(device_id, device_id),
+            "previousDeviceIds": sorted(old for old, current in previous.items() if current == device_id),
             "currentDesignation": row["designated"],
             "revision": row["revision"],
             "networkRosterRevision": row["networkRosterRevision"],
@@ -674,7 +697,8 @@ class TDHealthReadService:
         device["disabledActionReasons"] = {
             action: code for action, code in disabled.items() if code is not None
         }
-        self._disambiguate_roster_labels([device], network_id=network_id, now=now, labels=labels)
+        self._disambiguate_roster_labels([device], network_id=network_id, now=now, labels=labels,
+                                         previous=previous)
         return device
 
     def _require_roster_schema(self) -> None:
@@ -683,6 +707,38 @@ class TDHealthReadService:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_last_known'"
             ).fetchone() is None:
                 raise HealthUnavailableError("Roster requires a processed schema-v4 health store")
+
+    @staticmethod
+    def _finding_router_ids(rule_id: str, evidence: dict) -> tuple[str, ...]:
+        if rule_id != "network.current-path-redundancy":
+            return ()
+        return tuple(sorted({
+            *evidence.get("bridgeDeviceIds", ()),
+            *evidence.get("articulationDeviceIds", ()),
+            *evidence.get("solePathRouterIds", ()),
+            *evidence.get("alternatePathRouterIds", ()),
+        }))
+
+    def _finding_labels(self, rows: list[dict], *, network_id: str,
+                        device_ids: Sequence[str] = ()) -> dict[str, str]:
+        """Name finding devices exactly as the roster and comparisons do."""
+        labels = self._labels()
+        try:
+            self._require_roster_schema()
+        except HealthUnavailableError:
+            return labels
+        device_ids = list(device_ids)
+        for row in rows:
+            device_ids.extend(_decode_json(row["device_ids_json"], field="device IDs"))
+            evidence = _decode_json(row["evidence_json"], field="evidence")
+            if isinstance(evidence, dict):
+                device_ids.extend(self._finding_router_ids(row["rule_id"], evidence))
+        resolved = self._resolve_comparison_device_labels(
+            network_id=network_id, device_ids=device_ids,
+        )
+        return labels | {
+            device_id.removeprefix("extaddr:"): label for device_id, label in resolved.items()
+        }
 
     def _finding(
         self, row: dict, labels: dict[str, str], *, evaluator_version: str
@@ -762,14 +818,7 @@ class TDHealthReadService:
         evidence["materiality"] = materiality
         if variant is not None:
             evidence["presentationVariant"] = variant
-        router_ids = ()
-        if row["rule_id"] == "network.current-path-redundancy":
-            router_ids = tuple(sorted({
-                *evidence.get("bridgeDeviceIds", ()),
-                *evidence.get("articulationDeviceIds", ()),
-                *evidence.get("solePathRouterIds", ()),
-                *evidence.get("alternatePathRouterIds", ()),
-            }))
+        router_ids = self._finding_router_ids(row["rule_id"], evidence)
         return {
             "findingId": row["finding_id"],
             "ruleId": row["rule_id"],
@@ -884,19 +933,20 @@ class TDHealthReadService:
         if row is None:
             return None
         _validate_read_dataset(row["dataset_id"])
-        labels = self._labels()
+        records = self.store.finding_records(
+            row["assessment_id"],
+            status=status,
+            scope=scope,
+            device_id=device_id,
+            limit=limit,
+            offset=offset,
+        )
+        labels = self._finding_labels(records, network_id=row["network_id"])
         findings = [
             self._finding(
                 item, labels, evaluator_version=row["evaluator_version"]
             )
-            for item in self.store.finding_records(
-                row["assessment_id"],
-                status=status,
-                scope=scope,
-                device_id=device_id,
-                limit=limit,
-                offset=offset,
-            )
+            for item in records
         ]
         finding_count = self.store.finding_count(
             row["assessment_id"], status=status, scope=scope, device_id=device_id
@@ -1320,7 +1370,10 @@ class TDHealthReadService:
         )
         if row is None:
             return None
-        labels = self._labels()
+        assessment = self.assessment(assessment_id=assessment_id, grouped=False)
+        labels = self._finding_labels(
+            [], network_id=assessment["networkId"], device_ids=[device_id],
+        ) if assessment is not None else self._labels()
         result = {
             "deviceId": row["device_id"],
             "role": row["role"],
@@ -1330,10 +1383,9 @@ class TDHealthReadService:
             ),
             "displayName": self._display_name(device_id, labels),
         }
-        findings = self.assessment(assessment_id=assessment_id, grouped=False)
         result["findings"] = [
             finding
-            for finding in (findings or {}).get("findings", [])
+            for finding in (assessment or {}).get("findings", [])
             if device_id in finding["deviceIds"]
         ]
         return result

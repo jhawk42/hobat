@@ -14,19 +14,19 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME
-from td_health_history import (
-    import_expected_roster_from_label_map,
-    network_id_for_dataset,
-    previous_addresses_from_label_map,
-)
 from td_health_manifest import load_health_manifest
 from td_health_manifest_history import load_manifest_history
 from td_health_observation_model import device_id_from_ext_address
 from td_health_observation_store import HOBAT_DATABASE_FILENAME, HealthStoreError
 from td_health_policy import load_health_policy
-from td_health_processor import HealthProcessingError, ProcessingResult, build_processing_result, process_health
-from td_health_roster_mutation import reconcile_previous_addresses, set_cli_roster_device
+from td_health_processor import ProcessingResult, build_processing_result, process_health
+from td_health_roster_mutation import (
+    ROSTER_STATES,
+    set_cli_roster_device,
+    sync_roster,
+)
 from td_health_sqlite import (
+    ReassessmentBaselineUnavailable,
     SQLiteHealthStore,
     apply_health_schema_migrations,
     inspect_health_schema_migrations,
@@ -51,16 +51,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--datadir", default=None)
     commands = parser.add_subparsers(dest="health_command", required=True)
-    backfill = commands.add_parser(
-        "backfill-roster-eui", description="Preview or apply EUI aliases from a verified offline sweep.",
-    )
-    backfill.add_argument("--network", required=True)
-    backfill.add_argument("--evidence-dir", required=True, type=Path)
-    backfill.add_argument("--apply", action="store_true")
-    backfill.add_argument("--from-preview", type=Path)
-    select = backfill.add_mutually_exclusive_group()
-    select.add_argument("--select", action="append", default=[])
-    select.add_argument("--all-eligible", action="store_true")
     process_dataset = commands.add_parser(
         "process-dataset",
         description="Assess approved cached Thread datasets without live collection.",
@@ -87,26 +77,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory containing td-health-policy.json.",
     )
-    process_dataset.add_argument(
-        "--init-roster-from-label-map",
-        action="store_true",
-        help="Explicitly import expected extAddress entries from the static label map.",
+    roster = commands.add_parser(
+        "roster", description="List, sync, or change the roster of devices expected to be online.",
     )
-    process_dataset.add_argument(
-        "--reconcile-roster-from-label-map",
-        action="store_true",
-        help="Retire expected previous addresses recorded in the static label map.",
+    roster.add_argument("--network", help="Defaults to TD_EXT_PAN_ID, then the cached network info.")
+    roster_action = roster.add_mutually_exclusive_group()
+    roster_action.add_argument(
+        "--sync", action="store_true",
+        help="Preview following address changes and enrolling new devices.",
     )
-    process_dataset.add_argument("--yes", "--apply", action="store_true")
-    process_dataset.add_argument("--roster-list", action="store_true", help="List roster records for this network.")
-    process_dataset.add_argument("--roster-device", metavar="EXTADDR", help="Add or update this roster device identity.")
-    process_dataset.add_argument("--roster-label", help="Label to store with --roster-device.")
-    process_dataset.add_argument(
-        "--roster-state",
-        choices=("expected", "retired", "intentionally-offline", "intermittent"),
-        default=None,
-        help="State to set with --roster-device; omitted preserves an existing state.",
-    )
+    roster_action.add_argument("--device", metavar="EXTADDR", help="Set the state of one device.")
+    roster.add_argument("--apply", action="store_true", help="Save the --sync changes.")
+    roster.add_argument("--state", choices=ROSTER_STATES, help="New state for --device.")
+    roster.add_argument("--reason", help="Optional reason stored with --state.")
+    roster.add_argument("--json", action="store_true", dest="json_output")
+    roster.add_argument("--summary", action="store_true", help="With --sync --json, omit device details.")
     compare = commands.add_parser("compare", description="Compare two stored health assessments.")
     compare.add_argument("--before-assessment", required=True)
     compare.add_argument("--after-assessment", required=True)
@@ -457,35 +442,158 @@ def _run_schema_migration(args, data_dir: Path) -> int:
     return 1 if report["outcome"] == "refused" else 0
 
 
+def _print_columns(rows: Sequence[Sequence[str]]) -> None:
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
+    for row in rows:
+        print("  ".join([
+            *(cell.ljust(width) for cell, width in zip(row, widths)), row[-1],
+        ]).rstrip())
+
+
+def _print_roster_sync(document: dict[str, Any], *, apply: bool) -> None:
+    def address(device_id: str) -> str:
+        return device_id.removeprefix("extaddr:")
+
+    if document["actions"]:
+        _print_columns([
+            ("ACTION", "ADDRESS", "NAME", "STATE", "REASON"),
+            *((item["action"],
+               f"{', '.join(map(address, item['previousDeviceIds']))} → {address(item['deviceId'])}"
+               if item["action"] == "move" else address(item["deviceId"]),
+               item["label"] or "-", item["rosterState"], item["reason"] or "-")
+              for item in document["actions"]),
+        ])
+        print()
+    for hint in document["hints"]:
+        device = f"{address(hint['deviceId'])}  {hint['label'] or '-'}"
+        print(f"Hint: {device} is retired but online." if hint["hint"] == "retired-but-online"
+              else f"Hint: {device} was last seen {hint['lastSeenAt'][:10]}; consider retiring it.")
+    if document["hints"]:
+        print()
+    counts = document["counts"]
+    print(f"{counts['moved']} moved, {counts['enrolled']} enrolled, {counts['hints']} hints")
+    if not document["actions"]:
+        print("No changes needed.")
+    elif apply:
+        print("Roster saved.")
+    else:
+        print("Preview only. Add --apply to save these changes.")
+
+
+def _sync_roster(args: argparse.Namespace, data_dir: Path) -> int:
+    from contextlib import nullcontext
+    from device_label import _map_lock
+    from td_device_label_maintenance import read_address_owners, resolve_network
+
+    document = {"schemaVersion": 1, "operation": "roster-sync",
+                "mode": "apply" if args.apply else "preview"}
+    database_path = data_dir / HOBAT_DATABASE_FILENAME
+    if not database_path.is_file():
+        document.update(
+            status="no-database", networkId=args.network,
+            counts={"moved": 0, "enrolled": 0, "hints": 0}, actions=[], hints=[], reassessment=[],
+        )
+        print(json.dumps(document, sort_keys=True) if args.json_output
+              else "No health database yet, so there is nothing to sync.")
+        return 0
+    network_id = resolve_network(data_dir, args.network)
+    store = SQLiteHealthStore(database_path, read_only=not args.apply)
+    lock = _map_lock(data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME) if args.apply else nullcontext()
+    with lock:
+        previous, labels = read_address_owners(data_dir)
+        result = sync_roster(store, network_id=network_id, previous_addresses=previous,
+                             labels=labels, apply=args.apply)
+    document.update(result, status=(
+        "evaluated" if not args.apply else "applied" if result["actions"] else "no-change"
+    ))
+    if args.json_output:
+        if args.summary:
+            document.update(actions=[], hints=[], reassessment=[])
+        print(json.dumps(document, sort_keys=True))
+    else:
+        _print_roster_sync(document, apply=args.apply)
+    return 0
+
+
+def _show_roster(args: argparse.Namespace, data_dir: Path) -> int:
+    from extaddr_device_label_map import load_extaddr_device_label_map_flexible
+    from td_device_label_maintenance import resolve_network
+
+    database_path = data_dir / HOBAT_DATABASE_FILENAME
+    if not database_path.is_file():
+        if args.device:
+            raise HealthStoreError("there is no health database yet; process health first")
+        print(json.dumps({"networkId": args.network, "devices": []}) if args.json_output
+              else "No health database yet.")
+        return 0
+    network_id = resolve_network(data_dir, args.network)
+    store = SQLiteHealthStore(database_path, read_only=not args.device)
+    document: dict[str, Any] = {"networkId": network_id}
+    if args.device:
+        mutation = set_cli_roster_device(
+            store, network_id=network_id, device_id=device_id_from_ext_address(args.device),
+            label=None, state=args.state, label_supplied=False, reason=args.reason,
+        )
+        document["mutation"] = asdict(mutation)
+    label_map = data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME
+    labels = load_extaddr_device_label_map_flexible(str(label_map)) if label_map.is_file() else {}
+    devices = [
+        {**record, "display_label":
+            labels.get(record["device_id"].removeprefix("extaddr:")) or record["label"]}
+        for record in store.expected_device_records(network_id)
+        if not args.device or record["device_id"] == mutation.device_id
+    ]
+    devices.sort(key=lambda item: ((item["display_label"] or "").casefold(), item["device_id"]))
+    document["devices"] = devices
+    if args.json_output:
+        print(json.dumps(document, sort_keys=True))
+        return 0
+    if not devices:
+        print("The roster is empty.")
+        return 0
+    _print_columns([
+        ("ADDRESS", "NAME", "STATE", "REASON"),
+        *((item["device_id"].removeprefix("extaddr:"), item["display_label"] or "-",
+           item["roster_state"], item["reason"] or "-") for item in devices),
+    ])
+    if args.device:
+        print("Roster saved." if mutation.changed else "No changes needed.")
+    return 0
+
+
+def _run_roster(args: argparse.Namespace, parser: argparse.ArgumentParser, data_dir: Path) -> int:
+    if args.apply and not args.sync:
+        parser.error("--apply requires --sync")
+    if args.summary and not (args.sync and args.json_output):
+        parser.error("--summary requires --sync --json")
+    if bool(args.device) != (args.state is not None):
+        parser.error("--device and --state must be used together")
+    if args.reason is not None and not args.device:
+        parser.error("--reason requires --device")
+    if args.network is not None and not re.fullmatch(r"extpan:[0-9a-f]{16}", args.network):
+        parser.error("--network must be a canonical extpan identifier")
+    try:
+        return (_sync_roster if args.sync else _show_roster)(args, data_dir)
+    except ReassessmentBaselineUnavailable as exc:
+        message = (f"{exc}. No changes were saved. Run "
+                   "'td_cli health process-dataset --dataset all --allow-partial' and try again.")
+    except (HealthStoreError, OSError, ValueError, RecursionError, sqlite3.DatabaseError) as exc:
+        message = str(exc)
+    print(f"health roster: {message}", file=sys.stderr)
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     data_dir = resolve_data_dir(
         args.datadir,
         create_default=(
-            args.health_command not in {"migrate-history", "migrate", "prepare-history",
-                                        "backfill-roster-eui"}
-            and not getattr(args, "reconcile_roster_from_label_map", False)
+            args.health_command not in {"migrate-history", "migrate", "prepare-history", "roster"}
         ),
     )
-    if args.health_command == "backfill-roster-eui":
-        from td_health_roster_backfill import backfill_roster_eui
-
-        if args.apply != (args.from_preview is not None):
-            parser.error("--apply and --from-preview must be used together")
-        try:
-            reviewed = json.loads(args.from_preview.read_bytes()) if args.from_preview else None
-            if args.apply and not isinstance(reviewed, dict):
-                raise ValueError("Saved preview must be a JSON object")
-            report = backfill_roster_eui(
-                data_dir / HOBAT_DATABASE_FILENAME, network=args.network,
-                evidence_dir=args.evidence_dir, reviewed=reviewed, selected=tuple(args.select),
-                all_eligible=args.all_eligible,
-            )
-        except (ValueError, OSError, HealthStoreError, sqlite3.DatabaseError) as exc:
-            parser.error(str(exc))
-        print(json.dumps(report, sort_keys=True))
-        return 0
+    if args.health_command == "roster":
+        return _run_roster(args, parser, data_dir)
     if args.health_command == "migrate":
         return _run_schema_migration(args, data_dir)
     if args.health_command == "prepare-history":
@@ -563,109 +671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.dry_run and args.export_latest:
         parser.error("--dry-run cannot be combined with --export-latest")
-    roster_actions = sum(
-        bool(value)
-        for value in (args.init_roster_from_label_map, args.reconcile_roster_from_label_map,
-                      args.roster_list, args.roster_device)
-    )
-    if roster_actions > 1:
-        parser.error("roster operations are mutually exclusive")
-    if (args.roster_label is not None or args.roster_state is not None) and not args.roster_device:
-        parser.error("--roster-label and --roster-state require --roster-device")
-    if args.dataset == "all" and (roster_actions or args.export_latest):
-        parser.error("--dataset all cannot be combined with roster operations or --export-latest")
-
-    if args.reconcile_roster_from_label_map:
-        if args.dry_run and args.yes:
-            parser.error("--dry-run cannot be combined with --yes or --apply")
-        if args.export_latest:
-            parser.error("--export-latest cannot be combined with roster reconciliation")
-        database_path = data_dir / HOBAT_DATABASE_FILENAME
-        if not database_path.is_file():
-            parser.error("Health store is not available")
-        if not args.dry_run and not args.yes:
-            if not sys.stdin.isatty():
-                parser.error("Noninteractive roster reconciliation requires --yes or --apply")
-            if input("Retire previous roster addresses? [y/N] ").strip().lower() != "y":
-                print("Roster reconciliation cancelled.")
-                return 0
-        from contextlib import nullcontext
-        from device_label import _map_lock
-
-        try:
-            network_id = network_id_for_dataset(data_dir=data_dir, dataset_id=args.dataset)
-            map_path = data_dir / EXTADDR_DEVICE_LABEL_MAP_FILENAME
-            lock = nullcontext() if args.dry_run else _map_lock(map_path)
-            with lock:
-                addresses = previous_addresses_from_label_map(data_dir)
-                store = SQLiteHealthStore(database_path, read_only=True)
-                document = reconcile_previous_addresses(
-                    store, network_id=network_id, dataset_id=args.dataset,
-                    addresses=addresses, dry_run=args.dry_run,
-                )
-        except (HealthProcessingError, HealthStoreError, OSError, ValueError,
-                sqlite3.DatabaseError, TimeoutError) as exc:
-            parser.error(str(exc))
-        if args.json_output:
-            print(json.dumps(document, sort_keys=True))
-        else:
-            for item in document["items"]:
-                print(f"{item['deviceId']} -> {item['primaryDeviceId']}: "
-                      f"{item['action']} ({item['rosterState'] or 'not present'})")
-            print(f"{'Would retire' if args.dry_run else 'Retired'} {document['retired']} devices.")
-        return 0
-
-    if args.yes:
-        parser.error("--yes or --apply requires --reconcile-roster-from-label-map")
-
-    if args.init_roster_from_label_map:
-        store = SQLiteHealthStore(data_dir / HOBAT_DATABASE_FILENAME)
-        imported = import_expected_roster_from_label_map(
-            data_dir=data_dir, dataset_id=args.dataset, store=store
-        )
-        document = {
-            "networkId": imported.network_id,
-            "imported": imported.imported,
-            "alreadyPresent": imported.already_present,
-            "skipped": imported.skipped,
-        }
-        print(json.dumps(document, sort_keys=True) if args.json_output else (
-            f"Imported {imported.imported} expected devices for {imported.network_id}; "
-            f"already present {imported.already_present}; skipped {imported.skipped}."
-        ))
-        return 0
-
-    if args.roster_list or args.roster_device:
-        store = SQLiteHealthStore(data_dir / HOBAT_DATABASE_FILENAME)
-        network_id = network_id_for_dataset(data_dir=data_dir, dataset_id=args.dataset)
-        mutation = None
-        if args.roster_device:
-            try:
-                device_id = device_id_from_ext_address(args.roster_device)
-            except ValueError as exc:
-                parser.error(str(exc))
-            try:
-                mutation = set_cli_roster_device(
-                    store,
-                    network_id=network_id,
-                    device_id=device_id,
-                    label=args.roster_label,
-                    state=args.roster_state,
-                    label_supplied=args.roster_label is not None,
-                )
-            except ValueError as exc:
-                parser.error(str(exc))
-        records = store.expected_device_records(network_id)
-        document = {"networkId": network_id, "devices": records}
-        if mutation is not None:
-            document["mutation"] = asdict(mutation)
-        if args.json_output:
-            print(json.dumps(document, sort_keys=True))
-        else:
-            for record in records:
-                label = f" ({record['label']})" if record["label"] else ""
-                print(f"{record['device_id']} {record['roster_state']}{label}")
-        return 0
+    if args.dataset == "all" and args.export_latest:
+        parser.error("--dataset all cannot be combined with --export-latest")
 
     policy = load_health_policy(args.policy_config_dir or Path.cwd() / "config")
     dataset_ids = (

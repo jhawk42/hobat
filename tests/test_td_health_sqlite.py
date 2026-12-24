@@ -1914,38 +1914,16 @@ def test_roster_cli_writes_are_audited_revisioned_and_label_only_is_nonreactivat
         ]
 
 
-def test_roster_import_is_additive_idempotent_and_purge_removes_its_audit(tmp_path) -> None:
-    from td_health_roster_mutation import add_expected_devices_from_label_map
-
+def test_purge_device_removes_only_its_roster_entry_and_audit(tmp_path) -> None:
     store = SQLiteHealthStore(tmp_path / "health.db")
     network_id = "extpan:78b9775b001c1cbe"
-    existing_id = "extaddr:8672766ae0578187"
-    imported_id = "extaddr:1111111111111111"
-    store.upsert_expected_device(network_id, existing_id, "Operator label", "retired")
-
-    first = add_expected_devices_from_label_map(
-        store,
-        network_id=network_id,
-        devices=((existing_id, "Static label"), (imported_id, "New device")),
-    )
-    assert (first.imported, first.already_present, first.skipped) == (1, 1, 0)
-    rows = {row["device_id"]: row for row in store.expected_device_records(network_id)}
-    assert rows[existing_id]["label"] == "Operator label"
-    assert rows[existing_id]["roster_state"] == "retired"
-    assert rows[imported_id]["roster_state"] == "expected"
-
-    repeated = add_expected_devices_from_label_map(
-        store,
-        network_id=network_id,
-        devices=((existing_id, "Changed label"), (imported_id, "Changed label")),
-    )
-    assert (repeated.imported, repeated.already_present) == (0, 2)
-    assert rows[existing_id]["revision"] == 1
-    assert rows[imported_id]["revision"] == 1
-
-    result = store.purge_device(existing_id, network_id=network_id)
+    purged_id, kept_id = "extaddr:8672766ae0578187", "extaddr:1111111111111111"
+    for device_id in (purged_id, kept_id):
+        store.upsert_expected_device(network_id, device_id, "Label", "expected")
+    result = store.purge_device(purged_id, network_id=network_id)
     assert result.deleted["expected_devices"] == 1
     assert result.deleted["roster_lifecycle_events"] == 1
+    assert store.expected_device_ids(network_id) == {kept_id}
     with closing(sqlite3.connect(store.path)) as connection, connection:
         assert connection.execute("SELECT COUNT(*) FROM roster_lifecycle_events").fetchone()[0] == 1
 

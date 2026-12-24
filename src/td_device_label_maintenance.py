@@ -87,6 +87,18 @@ def _index(records):
     return addresses, history, euis
 
 
+def read_address_owners(directory):
+    """Return validated old-to-current addresses, and the label of every address."""
+    raw, _ = _read_map(Path(directory) / EXTADDR_DEVICE_LABEL_MAP_FILENAME)
+    records = [] if raw is None else strict_json(raw)
+    addresses, history, _ = _index(records)
+    current = {index: address for address, index in addresses.items()}
+    return (
+        {old: current[index] for old, index in history.items()},
+        {address: _label(records[index]) for address, index in (addresses | history).items()},
+    )
+
+
 def _label(row):
     return normalize_valid_device_label(row.get("deviceLabel") or row.get("device_label"))
 

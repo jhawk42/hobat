@@ -825,6 +825,14 @@ function renderWorkspaceJobs() {
       if (reasons.length) summary.title = reasons.join("\n");
       rowEl.cells[2].appendChild(summary);
     }
+    const rosterStep = job.progress?.steps?.["health:roster-sync"];
+    if (rosterStep) {
+      const summary = document.createElement("div");
+      const counts = Object.entries(rosterStep.roster_sync ?? {}).map(([name, count]) => `${name}: ${count}`);
+      summary.textContent = ["Roster sync", rosterStep.status, rosterStep.reason, ...counts]
+        .filter(Boolean).join(" · ");
+      rowEl.cells[2].appendChild(summary);
+    }
     const actionCellEl = document.createElement("td");
     const cancelEl = document.createElement("button");
     cancelEl.type = "button";

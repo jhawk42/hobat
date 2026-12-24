@@ -750,6 +750,10 @@ not the scheduler is enabled:
 | Cache Only | Never update | Never update |
 | During a nightly run | Never update; an explicit refresh returns 409 | Never update |
 
+Loading the map never changes the device roster. Only the nightly
+`health:roster-sync` step, `td_cli health roster`, and the dashboard roster
+actions do.
+
 If an update fails, an ordinary load serves the saved map and the server logs a
 warning. An explicit refresh, or a load with no saved map, returns the error. If
 the update finds no devices and there is no map, the response is 404. The server

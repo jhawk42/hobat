@@ -91,6 +91,8 @@ _HEALTH = _Step("health:process-all", "health", "process-dataset", "processing",
 _REPACK = _Step("system:repack", "system", "database repack", "maintenance",
                 ("system", "database", "repack"))
 _PURGE_ID = "health:purge"
+_ROSTER_ID = "health:roster-sync"
+_ROSTER_COUNTS = ("moved", "enrolled", "hints")
 _COLLECTION = (
     _probe("otbr-cli"),
     _collect("otbr-cli", "thread-network-info"),
@@ -143,9 +145,16 @@ def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
                "--allow-partial", "--json"))
         for dataset in (*_SOURCE_UNIFIED, _MULTI_UNIFIED)
     )
+    roster = ()
     if settings.device_label_mode == "off":
         collection = _COLLECTION
     else:
+        # Enrollment needs tonight's stored observation, so this follows health processing.
+        roster = (_Step(
+            _ROSTER_ID, "health", "roster sync", "processing",
+            ("health", "roster", "--sync", "--network", network, "--json", "--summary",
+             *(("--apply",) if settings.device_label_mode == "apply" else ())),
+        ),)
         label = _Step(
             _LABEL_STEP_ID, "device-label", "maintain", "label-maintenance",
             ("device-label", "--maintain", "--network", network, "--max-evidence-age",
@@ -153,7 +162,7 @@ def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
              *(("--apply",) if settings.device_label_mode == "apply" else ())),
         )
         collection = (*_COLLECTION[:-1], *_THREAD_WATCH, label, _COLLECTION[-1])
-    return (*collection, *unified, _HEALTH, purge, _REPACK)
+    return (*collection, *unified, _HEALTH, *roster, purge, _REPACK)
 
 
 def _label_result(evidence, result, network, automatic):
@@ -308,7 +317,7 @@ class _CommandEvidence:
     def __init__(self, step: _Step, run_id: str, run_cmd: str):
         self.step = step
         self.correlation = dict(run_id=run_id, run_cmd=run_cmd)
-        self.maintenance_stdout = bytearray()
+        self.result_stdout = bytearray()
         self.label_stdout = bytearray()
         self.label_acquired = False
         self.event_counts: Counter = Counter()
@@ -328,12 +337,12 @@ class _CommandEvidence:
             if line == LOCK_ACQUIRED:
                 self.label_acquired = True
                 return
-        if self.step.id == _PURGE_ID and stream == "stdout":
+        if self.step.id in (_PURGE_ID, _ROSTER_ID) and stream == "stdout":
             encoded = (line + "\n").encode("utf-8")[-_TAIL_BYTES:]
-            overflow = len(self.maintenance_stdout) + len(encoded) - _TAIL_BYTES
+            overflow = len(self.result_stdout) + len(encoded) - _TAIL_BYTES
             if overflow > 0:
-                del self.maintenance_stdout[:overflow]
-            self.maintenance_stdout.extend(encoded)
+                del self.result_stdout[:overflow]
+            self.result_stdout.extend(encoded)
         prefix = _PREFIX.match(line)
         level_name = prefix["level"] if prefix else "INFO"
         body = line[prefix.end():] if prefix else line
@@ -362,7 +371,7 @@ class _CommandEvidence:
                 self.coverage_truncated = True
 
     def purge_counts(self) -> dict[str, int] | None:
-        for line in reversed(bytes(self.maintenance_stdout).splitlines()):
+        for line in reversed(bytes(self.result_stdout).splitlines()):
             try:
                 document = json.loads(line)
             except (ValueError, RecursionError):
@@ -374,6 +383,18 @@ class _CommandEvidence:
                             and type(count) is int
                             for key, count in deleted.items())):
                 return deleted
+        return None
+
+    def roster_counts(self) -> dict[str, int] | None:
+        for line in reversed(bytes(self.result_stdout).splitlines()):
+            try:
+                document = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if (isinstance(document, dict) and document.get("operation") == "roster-sync"
+                    and isinstance(counts := document.get("counts"), dict)
+                    and all(type(counts.get(key)) is int for key in _ROSTER_COUNTS)):
+                return {key: counts[key] for key in _ROSTER_COUNTS}
         return None
 
     def truncated(self, stream: str) -> bool:
@@ -578,6 +599,8 @@ class _Run:
                 fields["device_label"] = {key: value for key, value in label_fields.items() if value is not None}
             if step.id == _PURGE_ID and outcome == "completed":
                 fields["deleted"] = evidence.purge_counts()
+            if step.id == _ROSTER_ID and outcome == "completed":
+                fields["roster_sync"] = evidence.roster_counts()
             self.results[step.id] = dict(step.identity(), run_cmd=run_cmd, **fields)
             diagnostic = redact_sensitive_text(result.error)[:512] if result.error else None
             _log("command_end", **identity, **fields, **_TIMING,

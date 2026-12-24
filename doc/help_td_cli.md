@@ -632,10 +632,12 @@ td_cli process-eve ...
 ### `health`
 
 ```text
-td_cli health process-dataset --dataset DATASET [--allow-partial] [--dry-run] [--json]
-td_cli health process-dataset --dataset DATASET --reconcile-roster-from-label-map
-                              [--dry-run | --yes | --apply] [--json]
+td_cli health process-dataset --dataset all|DATASET [--allow-partial] [--dry-run] [--json]
                               [--export-latest [FILE]]
+td_cli health roster [--network NETWORK_ID] [--json]
+td_cli health roster --sync [--apply] [--network NETWORK_ID] [--json [--summary]]
+td_cli health roster --device EXTADDR --state STATE [--reason TEXT]
+                              [--network NETWORK_ID] [--json]
 td_cli health compare --before-assessment ID --after-assessment ID [--dry-run] [--json]
 td_cli health migrate (--check | --apply) [--json]
 td_cli health migrate-history --dataset all|DATASET [--network NETWORK_ID]
@@ -651,7 +653,7 @@ td_cli health purge-by-device --device EXTADDR [--network NETWORK_ID]
 collection. `compare` compares two stored assessments. `migrate-history`
 replays validated retained evidence after an operator-managed backup; run it
 only in a health-writer maintenance window. The processing command also
-supports roster administration and policy options; see
+supports policy options; see
 [Thread Network Health](thread_network_health.md) for its full contract and
 examples.
 
@@ -662,38 +664,28 @@ startup can apply the same online migrations automatically. Schema migration
 does not replay history. Recovery copies are excluded from directory backups
 and preserved by restore.
 
-`health backfill-roster-eui` previews missing EUIs for existing devices in one
-network from a retained, producer-bound OTBR sweep. The output is always JSON.
-Keep both the evidence and saved preview private.
+`health roster` lists the devices you expect to be online. `--sync` previews
+changes that follow address changes and enroll new devices; add `--apply` to
+save them. See
+[Keep the roster current](thread_network_health.md#keep-the-roster-current) for
+the rules.
 
-```sh
-td_cli health backfill-roster-eui --network "$NET" --evidence-dir "$CAPTURE" > "$PREVIEW"
-td_cli health backfill-roster-eui --network "$NET" --evidence-dir "$CAPTURE" \
-  --apply --from-preview "$PREVIEW" --all-eligible
-```
+- The network comes from `TD_EXT_PAN_ID`, then the cached OTBR network info.
+  Use `--network` to override that.
+- `STATE` is `expected`, `retired`, `intentionally-offline`, or `intermittent`.
+  Setting `expected` on a device in another state starts a fresh absence count.
+  Repeating a device's current state saves only a new `--reason`, except that
+  an entry made by sync becomes your choice.
+- Names come from the label map. Change them with [`device-label`](#device-label).
+- `--summary` reduces the `--sync --json` output to counts.
+- The command exits 0 on success, 1 when it saves nothing because of an error,
+  and 2 for invalid options. Without a health database, `--sync` has nothing to
+  do and exits 0.
 
-Review the preview before applying. Use repeated `--select ID` instead of
-`--all-eligible` to restrict the batch to reviewed `fill-eui` candidates.
-For a nonempty apply, the command takes a verified SQLite backup and adds the
-aliases in one transaction (including the v10-to-v11 upgrade if needed).
-Changed evidence or roster identity facts require a fresh preview. A fresh
-preview after a successful import reports matching aliases as no-ops.
-Normal roster EUI facts take precedence; list/detail reads expose the alias
-provenance and flag disagreement. The import does not change timestamps of
-observations, roster membership, assessments, Unified, or device labels.
-
-Roster writes are network-scoped. `--roster-label` without `--roster-state`
-preserves the existing designation and monitoring epoch. Setting
-`--roster-state expected` explicitly reactivates a non-Expected device and
-starts a fresh absence-monitoring epoch; equal label/state updates are no-ops.
-Importing the static label map with `--init-roster-from-label-map` enrolls
-every map row as an expected device. Review the map first, because
-[automatic label rows](#device-label) make it larger. The import is additive:
-it does not clear Intentionally Offline or Retired designations. Retired remains retained until
-explicitly returned to Expected. The dashboard exposes the same confirmed
-per-device lifecycle transitions through `PATCH /api/health/roster/{device_id}`;
-that mutation route is not authenticated, so protect it with the same trusted
-network or authenticated reverse-proxy boundary as other API mutations.
+The dashboard changes one device at a time through
+`PATCH /api/health/roster/{device_id}`. That route is not authenticated, so
+protect it with the same trusted network or authenticated reverse proxy as the
+other API mutations.
 
 Age purge defaults to 30 retained days and uses an exclusive UTC cutoff.
 `purge-all` removes health-domain records and roster entries but preserves the
@@ -722,7 +714,8 @@ skips the CLI mesh tables and two REST fetch-all commands and disables CLI
 child expansion; scheduled runs always use the full workflow. Run-now never
 does monthly repack. A printed job ID means accepted, not completed.
 
-Full and quick runs also maintain [device labels](#device-label), unless
+Full and quick runs also maintain [device labels](#device-label) and, after
+health processing, the [device roster](#health), unless
 `TD_SCHEDULER_DEVICE_LABEL_MODE` is `off` on the server. The default, `apply`,
 saves changes; `report` only previews them. The `--apply` option of `run-now`
 starts the job and does not change this mode. When labels are maintained, the

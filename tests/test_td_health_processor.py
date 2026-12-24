@@ -651,10 +651,11 @@ def test_roster_disambiguates_labels_across_pages_and_priorities(tmp_path) -> No
         {"extAddress": first_id.removeprefix("extaddr:"), "deviceLabel": "Desk"},
     ]), encoding="utf-8")
     assert service.roster_device(network_id=network_id, device_id=first_id)["labelOrigin"] == "static"
-    store.upsert_expected_device(network_id, first_id, "Desk")
-    assert service.roster_device(network_id=network_id, device_id=first_id)["labelOrigin"] == "expected"
-    assert service.roster_device(network_id=network_id, device_id=second_id)["labelAmbiguity"] == "duplicate label"
     store.upsert_expected_device(network_id, first_id, "Office")
+    assert service.roster_device(network_id=network_id, device_id=first_id)["labelOrigin"] == "static"
+    assert service.roster_device(network_id=network_id, device_id=second_id)["labelAmbiguity"] == "duplicate label"
+    (tmp_path / "td-static-extaddr-device-label.json").unlink()
+    assert service.roster_device(network_id=network_id, device_id=first_id)["labelOrigin"] == "expected"
     assert service.roster_device(network_id=network_id, device_id=second_id)["labelAmbiguity"] == "none"
 
 

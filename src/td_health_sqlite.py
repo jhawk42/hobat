@@ -2312,22 +2312,19 @@ class SQLiteHealthStore:
                 ) else None
             return data if data["fields"] or data["designated"] or data["lastEndpointPresenceAt"] else None
 
-    def roster_label_candidates(self, *, network_id: str, label: str,
-                                limit: int, offset: int) -> list[dict]:
+    def roster_label_device_ids(self, *, network_id: str, labels: set[str]) -> set[str]:
+        """Return devices whose stored or last observed label is one of the given labels."""
+        observed = [json.dumps(label, sort_keys=True, separators=(",", ":")) for label in labels]
         with closing(self._connect()) as connection:
-            connection.execute("BEGIN")
-            rows = connection.execute(
-                """SELECT device_id FROM (
-                     SELECT device_id FROM expected_devices WHERE network_id=? AND label=?
-                     UNION
-                     SELECT device_id FROM device_last_known WHERE network_id=?
-                       AND field_key='deviceLabel' AND value_json=?
-                   ) ORDER BY device_id LIMIT ? OFFSET ?""",
-                (network_id, label, network_id, json.dumps(label, sort_keys=True, separators=(",", ":")),
-                 limit, offset),
-            ).fetchall()
-            return [self._roster_device_rows(connection, network_id, row["device_id"])
-                    for row in rows]
+            return {row["device_id"] for row in connection.execute(
+                """SELECT device_id FROM expected_devices
+                   WHERE network_id=? AND label IN (SELECT value FROM json_each(?))
+                   UNION
+                   SELECT device_id FROM device_last_known
+                   WHERE network_id=? AND field_key='deviceLabel'
+                     AND value_json IN (SELECT value FROM json_each(?))""",
+                (network_id, json.dumps(sorted(labels)), network_id, json.dumps(observed)),
+            )}
 
     def roster_device_rows(
         self, *, network_id: str, device_ids: list[str]
@@ -4333,6 +4330,30 @@ class SQLiteHealthStore:
             group[1].update(device.device_id for device in original.devices)
         state.offset = len(rows)
         return groups
+
+    @staticmethod
+    def _complete_otbr_collections(
+        connection: sqlite3.Connection, network_id: str,
+    ) -> dict[str, list[frozenset[str]]]:
+        """Return the devices in each complete OTBR collection, newest first, per source."""
+        domains = ("otbr-cli", "otbr-restapi")
+        history = _RetainedHistory(connection, network_id, scan_network=False)
+        # Multi-source rows share OTBR evidence but also contain devices from other sources.
+        history.rows[:] = [
+            row for row in history.rows
+            if row["datasource_id"] in domains and row["completeness"] == "complete"
+        ]
+        collections = {}
+        for domain in domains:
+            groups = SQLiteHealthStore._qualified_absence_groups(
+                history, domain=domain, file_mode=False,
+            )
+            newest = sorted(
+                groups.values(), key=lambda group: SQLiteHealthStore._utc_instant(group[0]),
+                reverse=True,
+            )
+            collections[domain] = [frozenset(devices) for _, devices in newest]
+        return collections
 
     @staticmethod
     def _count_qualified_absences(groups: _AbsenceGroups, *, witness, expected_records):

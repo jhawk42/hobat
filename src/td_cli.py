@@ -420,10 +420,10 @@ def _add_process_commands(subparsers: argparse._SubParsersAction) -> None:
         help="Assess approved cached Thread datasets",
         add_help=False,
     )
-    health_commands.add_parser("compare", help="Compare stored health assessments", add_help=False)
     health_commands.add_parser(
-        "backfill-roster-eui", help="Review or apply captured roster EUI aliases", add_help=False,
+        "roster", help="List, sync, or change the roster of expected devices", add_help=False,
     )
+    health_commands.add_parser("compare", help="Compare stored health assessments", add_help=False)
     health_commands.add_parser(
         "prepare-history", help="Prepare bounded cache-only health history", add_help=False,
     )
@@ -676,7 +676,7 @@ def build_parser() -> argparse.ArgumentParser:
         usage: td_cli process-eve [-h] ...
 
     health
-        usage: td_cli health [-h] {process-dataset,purge,purge-all,purge-by-device,purge-retired-results} ...
+        usage: td_cli health [-h] {process-dataset,roster,purge,purge-all,purge-by-device,purge-retired-results} ...
 
     system
         usage: td_cli system [-h] backups {create,restore} ...
@@ -1460,7 +1460,7 @@ def _run_command(
         args.command == "ha-matter-ws"
         and args.ha_matter_command == "device"
         and args.ha_matter_device_command == "ping"
-    ) or (args.command == "health" and args.health_command == "backfill-roster-eui") or (
+    ) or (
         args.command in {"health", "system", "unify-dataset", "source-probe"} and "--json" in extras
     ) or (
         args.command == "system"

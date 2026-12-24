@@ -1955,6 +1955,12 @@ export function renderHealthRosterDetail(container, detail, presenceState, actio
   }`);
   appendText(container, "p", `Current roster designation: ${rosterLabel(detail.rosterState)}`);
   appendText(container, "p", `Last endpoint presence: ${detail.lastEndpointPresenceAt || "Unknown"}`);
+  if (detail.currentDeviceId && detail.currentDeviceId !== detail.deviceId) {
+    appendText(container, "p", `Current address: ${detail.currentDeviceId}`);
+  }
+  if (detail.previousDeviceIds?.length) {
+    appendText(container, "p", `Previous addresses: ${detail.previousDeviceIds.join(", ")}`);
+  }
   if (detail.reason) appendText(container, "p", `Reason: ${detail.reason}`);
   if (detail.updatedAt) appendText(container, "p", `Updated: ${detail.updatedAt}`);
   if (detail.expectedSince) appendText(container, "p", `Expected since: ${detail.expectedSince}`);
