@@ -189,6 +189,17 @@ assertResult(eve, {
 });
 assert.deepEqual(eve.rawByIdForDetails.get("eve-a"), eveRows["0x1000"]);
 
+const eveRelationshipOnly = run("eve-enhanced", ["eve.json"], [[
+  { id: "eve-router", type: "router", routes: [{ to: "route-only" }], children: ["child-only"] },
+]]);
+assert.deepEqual(
+  new Set(eveRelationshipOnly.rawByIdForDetails.keys()),
+  new Set(["eve-router", "route-only", "child-only"]),
+);
+for (const id of ["route-only", "child-only"]) {
+  assert.deepEqual(eveRelationshipOnly.rawByIdForDetails.get(id), eveRelationshipOnly.nodeMap.get(id));
+}
+
 const borderRouterEvidence = run("eve-enhanced", ["eve.json"], [[
   { id: "legacy-border-router", type: "router", role: "border router", br: "yes" },
   { id: "explicit-non-border-router", type: "router", role: "border router", isBorderRouter: false },
@@ -276,7 +287,7 @@ assert.deepEqual(
     .map((edge) => [edge.id, [...edge.linkCategories].sort()]).sort(),
   [...expectedEveEdges].map(([id, categories]) => [id, [...categories].sort()]).sort(),
 );
-assert.deepEqual(new Set(cachedEve.rawByIdForDetails.keys()), cachedEveIds);
+assert.deepEqual(new Set(cachedEve.rawByIdForDetails.keys()), expectedEveIds);
 assert.deepEqual(cachedEve.sourceNames, ["eve"]);
 }
 

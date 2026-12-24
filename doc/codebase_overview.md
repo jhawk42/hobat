@@ -27,20 +27,20 @@ OTBR CLI / OTBR REST / HA Matter WS / Thread Watch / mDNS / Eve exports
 Browser <---- aiohttp web server ----> td_cli subprocess
 ```
 
-Eve and Thread Tools also provide operator-managed export inputs; Thread Tools
-conversion belongs to the browser adaptor rather than a live Python collector.
-The snapshot path is not the only browser/server flow. The dashboard also reads
-health assessments from `hobat_v1.db`, can request cache-only health processing,
-and can start transient device diagnostics. Source capabilities report cached
-files and source availability; when needed, the server performs bounded
-reachability probes. Device labels use a separate static-map read/update API.
+Eve and Thread Tools provide operator-managed export inputs. Python can
+process an Eve export into a topology snapshot; the Thread Tools topology
+adaptor runs in the browser. The dashboard can read stored health assessments,
+request cache-only processing, and start transient device diagnostics. Device
+labels use a separate JSON map and read/update API; the network-scoped roster
+is stored in SQLite. An opt-in scheduler in the web server runs collection and
+maintenance through the same CLI entry point.
 
 | Layer | Owners | Responsibility |
 |---|---|---|
 | Browser | `src/tdash.html`, `src/tdash.css`, `src/js/*.js` | Dataset selection, fetch sessions, merge/adaptation, filters, layouts, topology/table and Thread Network views, health views, appearance, and device actions |
-| HTTP server | `td_webserver.py` | Static assets, catalog and source capabilities, data allowlist, cache policy, jobs, health APIs, device actions, and device labels |
+| HTTP server | `td_webserver.py` | Static assets, catalog and source capabilities, data allowlist, cache policy, jobs, health and scheduler APIs, device actions, and device labels |
 | CLI dispatcher | `td_cli.py` | Top-level command tree and command-family dispatch |
-| Collectors | `otbr_cli_*.py`, `otbr_restapi_*.py`, `ha_matter_ws_*.py`, `mdns_*.py`, `eve_process.py` | Live collection, parsing, normalization, checkpoints, final snapshots |
+| Collectors and importers | `otbr_cli_*.py`, `otbr_restapi_*.py`, `ha_matter_ws_*.py`, `thread_watch_*.py`, `mdns_*.py`, `eve_process.py` | Source-owned live collection or export parsing, normalization, checkpoints where supported, and final snapshots |
 | Processing | `td_unified_dataset.py`, `merge_dataset.py`, `device_label.py`, `td_device_label_*.py`, `td_health_*.py`, `td_system_*.py` | Cache-only Unified materialization, cross-source merge, label-map maintenance and editing, health assessment/history, and system administration |
 | Shared contracts | `td_const.py`, `td_dataset_catalog.py`, `td_network_identity.py`, `td_source_authority.py`, `td_source_capabilities.py`, `td_device_fields.py`, `td_device_merge.py`, `td_record_merge.py`, `td_json_key_normalizer.py`, `util_*.py` | Catalog validation, source availability, filenames, identities, fields, merge policies, data paths, network and subprocess helpers |
 | Persistence | Effective data directory | Operator inputs, generated snapshots, and the Hobat-wide `hobat_v1.db` SQLite store |
@@ -54,16 +54,19 @@ uses vendored vis-network; dashboard table sorting is application-owned.
 
 | File | Responsibility |
 |---|---|
-| `td_cli.py` | Dispatcher for `otbr-cli`, `otbr-restapi`, `ha-matter-ws`, `mdns`, `process-eve`, `unify-dataset`, `source-probe`, `health`, `system`, `merge-dataset`/`merge-data`, and `device-label` |
+| `td_cli.py` | Dispatcher for `otbr-cli`, `otbr-restapi`, `ha-matter-ws`, `thread-watch`, `mdns`, `process-eve`, `unify-dataset`, `source-probe`, `health`, `system`, `merge-dataset`/`merge-data`, and `device-label` |
 | `td_unified_dataset.py` | Cache-only Unified source-primary assembly and catalog-owned four-primary composition with original raw authority/lineage, one outer lock, report-last publication/recovery, verified generation reads, and CLI |
-| `td_webserver.py` | aiohttp application, dataset catalog, source capabilities, file action registry, HTTP caching, background jobs, health APIs, device actions, and device-label API |
-| `td_scheduler*.py` | Opt-in local-calendar ownership, durable claims, exact CLI workflow, and bounded subprocess streaming; server keeps job and HTTP ownership |
-| `td_logging.py` | Shared logging configuration, structured collector events, and redaction of Thread secrets in sensitive output |
+| `td_webserver.py` | aiohttp application, dataset catalog, source capabilities, file action registry, HTTP caching, jobs, scheduler, health, device-action, and device-label APIs |
+| [td_scheduler.py](../src/td_scheduler.py), `td_scheduler_lock.py` | Scheduler settings, local-calendar slots, process ownership, and durable run claims |
+| [td_scheduler_workflow.py](../src/td_scheduler_workflow.py), `td_scheduler_process.py` | Ordered collection and maintenance steps, bounded subprocess streaming, and progress/results; the server owns HTTP and job state |
+| [td_logging.py](../src/td_logging.py) | Shared logging configuration, structured collector events, redaction, and bounded rotating CLI/server log files |
+| [td_capture.py](../src/td_capture.py) | Opt-in POSIX wrapper that forwards and separately records bounded raw stdout and stderr outside the served and data directories |
 | [td_collection_outcomes.py](../src/td_collection_outcomes.py) | Immutable, versioned collection facts, explicit attempt histories, bounded reason vocabulary, and shared outcome summaries; no evidence qualification or inferred attempts |
 | `td_dataset_catalog.py` | Dataset manifest validation and runtime catalog loading, including health roster policy projections |
-| `td_source_capabilities.py` | Cached source/file inventory and deduplicated, bounded dashboard availability probes; fresh live-only collection preflights through `td_cli source-probe` |
+| `td_source_capabilities.py` | Cached source/file inventory and deduplicated, bounded dashboard availability probes for OTBR CLI/REST, HA Matter, and Thread Watch; separate live-only `td_cli source-probe` preflights |
 | `td_source_authority.py` | Source-priority and per-field authority resolution from the catalog |
 | `td_network_identity.py` | Canonical Extended PAN IDs, network instance IDs, and observed/operator/unknown scope provenance |
+| [td_snapshot_security.py](../src/td_snapshot_security.py) | Shared sensitive-field detection for snapshot inputs and validation |
 | `td_device_actions.py` | Validation and allowlisted command construction for transient device diagnostics |
 | `td_const.py` | Authoritative Python cache filenames, data-directory constants, and Thread multicast addresses |
 | `td_device_fields.py` | Python field definitions, preferred names, aliases, identities, and placeholders |
@@ -98,6 +101,14 @@ Reusable collectors remain side-effect free when no output path is supplied.
 Progressive `.partial.json` files are separate checkpoints and never replace the
 mandatory final snapshot.
 
+`networkdiag fetch-all` attempts realm-local `ff03::1` and, by default, the
+network-specific `ff33` All Thread Nodes group derived from verified current
+mesh-local prefix evidence. The aggregate checkpoint can publish after each
+multicast attempt using the same identity collision policy as the final,
+before direct diagnostics finish. See
+[OTBR CLI multicast diagnostics](help_td_cli.md#otbr-cli-networkdiag-multicast-nodes)
+for the ladder and fallback policy.
+
 The per-router `meshdiag routerneighbortable`, `childtable`, and `childip6`
 collectors record an explicit table attempt for every queried router. On a
 timeout or explicit OTBR error, they may issue one bounded, two-attempt ping to
@@ -128,21 +139,24 @@ one router answered.
 | `otbr_restapi_topology.py` | Composite devices, diagnostics, and mesh-diagnostics sweep |
 | `otbr_restapi_download.py` | Fixed endpoint snapshot download |
 
-Batch REST diagnostics retain device mode from the selected roster. The default
-mode-aware policy uses an MTD fast pass, an optional MTD detail pass, and one
-FTD medium pass; it does not affect single-device diagnostics or mesh
-diagnostics. Same-set retries and pass outcomes belong to the diagnostic client,
-while the dispatchers own the canonical output and atomic provisional
-checkpoints. Missing or contradictory child mode remains an explicit legacy
-fallback rather than a guessed classification.
+Batch REST diagnostics use device mode from the selected inventory. Supported
+`diagnostics fetch-all` runs use `ff03` and verified `ff33` multicast first,
+then query uncovered devices by unicast. The mode-aware child policy uses an
+MTD fast pass, optional MTD detail, and an FTD medium pass. It does not affect
+single-device diagnostics or mesh diagnostics. Missing or contradictory child
+mode takes the legacy fallback rather than being guessed. The client owns
+attempts and retries; the dispatchers own final outputs and provisional
+checkpoints. See the [REST multicast hybrid](help_td_restapi_cli.md#multicast-hybrid---multicast-hybrid)
+for eligibility and coverage rules.
 
 For standard extended-address batches, the shared client skips any selected
 record with the explicit canonical-zero `mlEidIid` sentinel, independent of
 role or mode. Missing or noncanonical IID evidence keeps the existing request
-path. Guard skips are unresolved addressability, not offline evidence;
-dispatchers retain an all-guarded empty diagnostic snapshot and persist the
-current skip outcome separately. `queriedCount` includes normalized skips,
-while `attemptedCount` counts only devices with a diagnostic attempt.
+path. Guard skips are unresolved addressability, not offline evidence. When
+they leave no new diagnostic items, the dispatcher keeps the prior final
+snapshot, if any, and saves the current outcome separately. `queriedCount`
+includes normalized skips, while `attemptedCount` counts devices with a
+diagnostic attempt.
 
 Standalone `diagnostics fetch-all` enables child RLOC expansion by default;
 `--no-children-expand-by-rloc` disables it and is required for alternate
@@ -150,10 +164,10 @@ destination types. This second, one-level phase derives six-character child RLOC
 destinations from this run's parent `rloc16` and `childTable`, reuses the child
 pass policies, and validates the returned identity before publishing or
 checkpointing. Results are kept in a separate `childrenExpansion` outcome
-object, so base counters keep their meaning. The dispatcher only labels
-expansion checkpoints and preserves the prior snapshot when an incomplete
+object, so base counters keep their meaning. The dispatcher labels expansion
+checkpoints separately and preserves the prior snapshot when an incomplete
 expansion yields no items. Shared client calls, topology, mesh diagnostics, and
-single-device commands retain their existing defaults.
+single-device commands do not inherit the standalone expansion default.
 
 Standalone diagnostic and mesh-diagnostic batches persist full outcome
 companions even with `--items-only`; that flag changes the returned item shape,
@@ -219,7 +233,8 @@ guessed mask; missing/conflicting evidence skips optional enrichment.
 |---|---|
 | `mdns_thread_scopes.py`, `mdns_hap.py`, `mdns_matter.py`, `mdns_meshcop.py`, `mdns_thread_util.py` | Zeroconf discovery and source-specific service normalization |
 | `eve_process.py` | Eve export parsing, identifier conversion, and topology enrichment |
-| `thread_watch_client.py`, `thread_watch_snapshots.py`, `thread_watch_cli.py` | One bounded `/api/devices` request, lossless record construction, and digest-bound unknown-scope inventory publication |
+| `thread_watch_client.py`, `thread_watch_snapshots.py`, `thread_watch_cli.py` | One bounded `/api/devices` request, source record preservation with validated display projections, and digest-bound unknown-scope inventory publication |
+| [thread_watch_cache.py](../src/thread_watch_cache.py) | Verifies the exact snapshot/scope pair for data responses and capabilities |
 | `merge_dataset.py` | Input selection, normalization, identity-aware merge, validation report, and merged snapshot |
 | [merge_report.py](../src/merge_report.py) | Merge command input/result contracts, viable seed-identity checks, and atomic dataset/report publication with network context |
 | `merge_policy_identity.py`, `merge_policy_mdns.py`, `merge_policy_relationship.py` | Domain-specific identity matching, mDNS record handling, and relationship/route merge policy used by dataset merging |
@@ -237,11 +252,12 @@ guessed mask; missing/conflicting evidence skips optional enrichment.
 | [td_health_preparation.py](../src/td_health_preparation.py) | Versioned, digest-checked compressed observation/pair preparation with bounded storage; native retained samples remain authoritative |
 | `td_health_migration.py` | Read-only retained-history inventory, replay adapters, backup-first transactional migration, and report generation |
 | `td_health_manifest_history.py`, `td-dataset-manifest-history.json` | Immutable reviewed historical contracts and history-only source/target resolution; no Git or database I/O |
-| `td_health_graph.py`, `td_health_roster.py`, `td_health_roster_mutation.py`, `td_health_comparison.py` | Topology evidence graph, roster projections, lifecycle mutations and automatic sync, and stored-assessment comparisons |
+| `td_health_graph.py`, `td_health_roster.py`, `td_health_comparison.py` | Topology evidence graph, roster field and identity policy, and stored-assessment comparisons |
+| [td_health_roster_mutation.py](../src/td_health_roster_mutation.py) | CLI/API lifecycle writes and cache-only roster sync; records lifecycle changes and reassesses retained evidence transactionally |
 | `td_health_read.py`, `td_webserver.py` health routes | Query-only SQLite projections, assessment pinning, grouped findings, bounded history, and no-store HTTP responses |
 | `td_system_backups.py`, `td_system_cli.py`, `td_system_database.py`, `td_system_ping.py` | Data-directory backup/restore, SQLite database repacking, and bounded host ping |
 | `util_data.py` | Data-directory resolution and atomic JSON/text writes |
-| `util_network.py`, `util_convert.py`, `util_mac_counters.py` | Network, address conversion, and counter helpers |
+| `util_network.py`, `util_convert.py`, `util_mac_counters.py`, `util_subprocess.py` | Network, address conversion, counter, and bounded subprocess cleanup helpers |
 | `profile_wrapper_td_cli.py`, `profile_wrapper_td_webserver.py` | Development profiling wrappers |
 
 ### Cache-only Unified and Health Processing
@@ -272,6 +288,14 @@ mDNS remains enrichment-only and health-ineligible. Health processing verifies
 original cached evidence without collecting or rebuilding Unified data.
 Assessments, roster state, comparisons, and retained reproduction context live
 in SQLite; optional latest JSON reports are non-authoritative.
+
+Roster sync is a separate write from health processing or label maintenance.
+It can follow label-map address history and enroll an untracked address seen
+in both of the newest two qualifying complete collections from the same OTBR
+source. Thread Watch can supply label evidence but does not supply roster,
+Unified, or health evidence. See
+[Keep the roster current](thread_network_health.md#keep-the-roster-current).
+
 `health prepare-history` prepares bounded, resumable retained observation and
 comparison evidence without collection. Prepared payloads are derivative,
 validated against immutable native inputs, and never replace those inputs.
@@ -280,15 +304,16 @@ See [Thread Network Health](thread_network_health.md) and the
 
 ## Browser Modules
 
-Files under `src/js/` are browser-only JavaScript. All are ES modules except
-[tdash-theme.js](../src/js/tdash-theme.js), a blocking classic bootstrap loaded
-before styles to apply System/Light/Dark appearance without a first-paint flash.
+The dashboard's JavaScript under [src/js/](../src/js/) uses ES modules, except
+for [tdash-theme.js](../src/js/tdash-theme.js), a blocking classic bootstrap
+loaded before styles to apply System/Light/Dark appearance before first paint.
+The vendored vis-network bundle is also loaded as a classic script.
 `tdash-health.js` fetches and renders stored Python verdicts for health-eligible
 datasets. It does not contain health thresholds or reclassify evidence.
 
 | File | Responsibility |
 |---|---|
-| `tdash-ui.js` | DOM event wiring, source/dataset controls, view dispatch, settings/appearance, System logs/jobs/database, device details/labels, and insights |
+| `tdash-ui.js` | DOM event wiring, source/dataset controls, view dispatch, settings/appearance, System activity/jobs/database, device details/labels, and insights |
 | [tdash-theme.js](../src/js/tdash-theme.js) | Guarded local preference storage, System resolution, root theme attributes, cross-tab updates, and frozen global theme controller |
 | `tdash-activity.js` | Bounded browser activity log, metadata sanitization, and tracked HTTP requests |
 | `tdash-dataset-registry.js` | Catalog-backed source groups and selectable dataset definitions |
@@ -301,6 +326,7 @@ datasets. It does not contain health thresholds or reclassify evidence.
 | `tdash-adaptors.js` | Dispatch from dataset recipes to source adaptors |
 | `tdash-adaptor-*.js`, `tdash-adaptor-shared.js` | Source-specific record conversion and shared adaptor helpers |
 | `tdash-adaptor-model.js` | Canonical device/relationship/detail model and validated emission |
+| [tdash-adaptor-thread-watch.js](../src/js/tdash-adaptor-thread-watch.js) | One topology node per displayed inventory row, with source-local parent/child links and no inferred link measurements |
 | `tdash-adaptor-unified.js` | Committed Unified row/model projection, scoped relationship resolution, and typed native links without raw-file dispatch |
 | `tdash-source-authority.js` | Browser projection of catalog source authority for merge ordering |
 | `tdash-device-diagnostics.js` | Eligible device targets and supported transient diagnostic actions |
@@ -336,6 +362,13 @@ Unified `.report.json` commit markers, and operator-managed inputs.
 Python-owned fixed filenames are defined in `td_const.py`; browser filename
 literals are tested against the server registry.
 
+Routine CLI and server logs are separate from snapshots and browser activity.
+By default Python log records also go to `td-cli.log` or `td-web-server.log` in
+the effective data directory. The active files rotate at 20 MiB with one
+retained `.1` file each; these files are not served by the dashboard or
+included in backups. See the
+[logging and capture reference](help_td_cli.md#logging-and-secret-redaction).
+
 Canonical merge identities are:
 
 1. `extAddress`
@@ -359,10 +392,10 @@ See [Merge Thread Device Information](merge_thread_device_info.md) and
 
 ## Server and Cache Contract
 
-`td_webserver.py` serves only filenames present in `FILE_ACTION_MAP`, plus
-derived checkpoint filenames for dynamic entries. A `FileAction` contains the
-freshness limit, CLI action or `STATIC`, estimated cost, and an optional forced
-background flag.
+`GET /api/data/{filename}` serves only filenames in `FILE_ACTION_MAP`, plus
+derived checkpoint filenames for entries that opt in. A `FileAction` contains
+the freshness limit, CLI action or `STATIC`, estimated cost, and flags for
+forced background dispatch and checkpoint support.
 
 Browser API access is same-origin. API routes do not emit CORS authorization
 headers or handle cross-origin preflights. Changing the bind host or placing
@@ -370,7 +403,9 @@ Hobat behind a reverse proxy does not create an origin allowlist; the proxy must
 serve the dashboard and API from the same browser origin.
 
 - Fresh dynamic files are served from disk.
-- Missing or stale dynamic files invoke `td_cli` unless Cache Only is requested.
+- Missing or stale dynamic files can invoke `td_cli` unless Cache Only is
+  requested or a scheduler workflow blocks refresh. The label-map action
+  updates from cache only and is static when label mode is `report` or `off`.
 - Short actions are awaited and return the file.
 - Forced-background and long actions return HTTP 202 and a job ID.
 - Data responses support ETag and Last-Modified revalidation.

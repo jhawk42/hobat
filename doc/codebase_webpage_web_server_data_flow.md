@@ -1,52 +1,64 @@
 # Webpage, Web Server, and Data Flow
 
-This document covers `td_webserver.py`, `tdash.html`, `tdash.css`, and all
-browser modules under `src/js/`.
+This document covers [td_webserver.py](../src/td_webserver.py),
+[tdash.html](../src/tdash.html), [tdash.css](../src/tdash.css), and the
+browser modules under [src/js/](../src/js/). See the
+[Codebase Overview](codebase_overview.md) for Python module ownership.
 
 ## End-to-End Architecture
 
 ```text
-tdash.html + tdash.css
-        |
-        v
-tdash-ui.js -> /api/catalog -> /api/capabilities
-        |
-        v
-tdash-dataset.js -> /api/data/{filename}
-                                      |
-                                      v
-                              td_webserver.py
-                               /           \
-                    cached snapshot      td_cli subprocess
-                         |                     |
-                         +------ data/ <-------+
-                                  |
-                      raw finals / Unified generations
-                      hobat_v1.db health assessments
-                                  |
-                                  v
-                            JSON response
-                                  |
-                                  v
-buildDatasetRows -> buildDeviceProjections -> runAdaptor
-                              |                    |
-                              v                    v
-                   table + diagnostic filters   topology view model
+tdash.html + tdash.css -> tdash-ui.js
+  Startup -> GET /api/catalog, then GET /api/capabilities
+  Sync    -> tdash-dataset.js -> GET /api/data/{filename}
+                                 |-> serve cached file
+                                 `-> run td_cli if refresh is allowed
+                                     -> serve final or return 202 for polling
+  Data    -> buildDatasetRows -> device projections and recipe adaptor
+                                 -> Table, Topology, and Thread Network
+
+Separate paths through td_webserver.py:
+  Health reads      -> GET /api/health/* -> query-only SQLite
+  Health processing -> POST /api/health/process-dataset -> td_cli -> SQLite
+  Device actions    -> POST /api/device-actions -> transient jobs
+  Device labels     -> /api/device/{extAddress} and /label-save -> JSON map
+  Scheduler         -> timer or run API -> td_cli workflow -> job progress
 ```
 
-### Thread Watch Devices inventory
+The browser never calls collectors directly. Live work runs through
+`td_cli`; Unified materialization, health processing, and label maintenance
+read cached evidence. Eve imports and Thread Tools exports are
+operator-managed inputs; the Thread Tools topology adaptor runs in the
+browser. Availability probes are a separate bounded server path, not a
+collector refresh. See the
+[data-flow ownership table](merge_thread_device_info.md#ownership) for field,
+identity, authority, and projection ownership across Python and JavaScript.
+
+The catalog owns direct non-health dataset aliases and validates source/dataset
+pairs. Only canonical IDs appear in menus; `multi-source` replaces the synthetic
+`merged` source without renaming cache files or commands. Health IDs use an
+intentional cutover, not aliases; see the
+[operator cutover notes](thread_network_health.md#historical-dataset-identifier-cutover-2026-10-27).
+Canonical recipe lookup remains separate from the optional `selectable` menu
+flag, and source defaults must reference visible recipes in the same source.
+
+### Thread Watch Devices Inventory
 
 Thread Watch is a cache-first, health-ineligible Devices source. Its collector
 does one unfiltered read of a configured HTTP(S) review server's
-`/api/devices`, then publishes a raw-array snapshot plus a verified unknown
-scope companion. The companion is required for cache availability and every
-HTTP 200/304 response; it binds the exact snapshot bytes and keeps recorder
-state outside network identity, merge, roster, Unified, and health authority.
-Label maintenance can read its names and recent addresses, but that gives the
-inventory no network, merge, roster, or health authority.
-Cache Only can serve a valid pair regardless of age. Normal refresh uses the
-older of the two publication timestamps; requesting the companion never
-starts collection.
+`/api/devices`, then publishes an array of display records with the original
+rows under `threadWatch`, plus an unknown-scope companion. The companion binds
+the exact snapshot bytes. Capabilities and HTTP 200/304 responses require the
+verified pair. Label maintenance has its own evidence reader for names and
+recent addresses; the inventory does not establish network identity or
+provide merge, Unified, roster, or health evidence.
+
+Cache Only can serve a valid pair regardless of age. Normal freshness uses the
+older of the two publication timestamps. An invalid existing pair yields 409
+on a cache-only or conditional read; only a refresh-capable snapshot request
+can repair it. For a non-cache-only snapshot request that returns 409, the
+browser retries once with `no-cache`. The static companion route never starts
+collection. The snapshot refresh is asynchronous and has no checkpoint route.
 
 The browser treats array entries independently, even when addresses are
 duplicated or absent. The dataset loader keeps each `threadWatch` subtree out
@@ -57,32 +69,10 @@ devices that are not retired. The collector matches each explicit child
 row to a unique router using `parentExtAddress` and the router prefix encoded
 in the child's RLOC16, then adds a minimal OTBR-style `children` entry. The
 custom adaptor emits one node per displayed row and draws edges from those
-published relationships between displayed addresses. Older caches without a `children` projection still use the
-source-local address and RLOC16 checks in the browser. No child mode, timeout,
-RSSI, or link quality is inferred. Role projection still does not infer a
-router or child from RLOC16.
-Cache Only never starts collection. A missing valid cache can trigger
-a separate bounded capability probe, while a normal Sync/refresh uses the
-asynchronous Thread Watch file action. No `.partial.json` contract is
-advertised for this one-request collector.
-
-The browser never calls OTBR directly. Live work is owned by Python collectors
-started through `td_cli`; the browser consumes files from the configured data
-directory through the server allowlist. Not every CLI action collects live
-data: Unified materialization and health processing consume cached evidence.
-Eve and Thread Tools also support operator-managed exports, with Thread Tools
-conversion owned by its browser adaptor. Source-availability discovery is a
-separate bounded probe path in the Python web server, not a collector refresh.
-See the [data-flow ownership table](merge_thread_device_info.md#ownership) for
-the field, identity, authority, and projection owners in both runtimes.
-
-The catalog owns direct non-health dataset aliases and validates source/dataset
-pairs. Only canonical IDs appear in menus; `multi-source` replaces the synthetic
-`merged` source without renaming cache files or commands. Health IDs use an
-intentional cutover, not aliases; see the
-[operator cutover notes](thread_network_health.md#dataset-identifier-cutover-2026-10-27).
-Canonical recipe lookup remains separate from the optional `selectable` menu
-flag, and source defaults must reference visible recipes in the same source.
+published relationships between displayed rows. Older caches without a
+`children` projection still use the source-local address and RLOC16 checks in
+the browser. No child mode, timeout, RSSI, or link quality is inferred, and
+RLOC16 alone does not establish a role.
 
 ### Unified processing
 
@@ -223,8 +213,10 @@ rows never supply authority or observation time. See
 [Unified health qualification](thread_network_health.md#unified-health-qualification)
 for retained recipe, absence witness and replay guarantees.
 
-Unified HTTP row actions run `unify-dataset --allow-partial --json`, asynchronously
-with a 60-second subprocess budget. Companions are static, validated reads;
+Unified HTTP row actions run `unify-dataset` asynchronously with
+`--dataset <id> --allow-partial --json`. Their 40-second action estimate gives
+a 60-second subprocess budget at the default [timeout multiplier](#data-request-flow).
+Companions are static, validated reads;
 Unified checkpoint filenames are not exposed. Successful jobs carry coverage
 and materialization state, and data/revalidation responses carry
 `X-TD-Materialization-State`. Cache Only never starts a build. Capabilities report
@@ -249,6 +241,15 @@ across view changes; missing/invalid state cannot replace the last good view.
 
 The REST collectors own live requests, provisional checkpoints, final snapshots,
 and outcome companions; Unified and health processing only read that evidence.
+For supported default `diagnostics fetch-all` runs, the multicast hybrid
+collects `ff03` then verified `ff33` evidence before unicast. The dispatcher
+can seed a provisional checkpoint after `hybrid-A1` and `hybrid-A2` and, only
+after the scope recheck succeeds, after `hybrid-ff33`. Later checkpoints
+reconcile those previews with unicast and child expansion. REST topology,
+when it uses the hybrid, labels the stages with a `diagnostics.` prefix. Preview
+rows can change or disappear after reconciliation; a checkpoint does not
+establish final coverage.
+
 Standalone `diagnostics fetch-all` enables one-level child RLOC expansion by
 default. `--no-children-expand-by-rloc` disables it and is required for alternate
 destination types. Expansion uses this run's parent identity and child tables,
@@ -361,6 +362,9 @@ it does not trigger a separate live collection.
 | `DELETE /api/job/{job_id}` | `handle_job_cancel_api` | Request cancellation of a running job |
 | `GET /api/jobs` | `handle_jobs_api` | Return a no-store projection of all active generic, health, and device-action jobs |
 | `DELETE /api/jobs` | `handle_jobs_cancel_api` | Request deterministic, idempotent cancellation of all active jobs |
+| `GET /api/scheduler` | `handle_scheduler_api` | Read scheduler status, retention, next slot, and last run |
+| `PATCH /api/scheduler` | `handle_scheduler_api` | Pause or resume the timer without cancelling work |
+| `POST /api/scheduler/run` | `handle_scheduler_run_api` | Start a full or quick workflow as a background job |
 | `GET /api/health/summary` | `handle_health_summary_api` | Read a pinned or latest grouped assessment |
 | `GET /api/health/findings` | `handle_health_findings_api` | Read filtered or paginated findings for an assessment |
 | `GET /api/health/devices/{device_id}` | `handle_health_device_api` | Read one device's findings and approved health evidence |
@@ -375,30 +379,33 @@ it does not trigger a separate live collection.
 | `GET /api/health/latest` | `handle_health_latest_api` | Read the latest eligible assessment |
 | `GET /api/health/capabilities` | `handle_health_capabilities_api` | Report health-store read capabilities |
 | `POST /api/health/process-dataset` | `handle_health_process_dataset_api` | Process one approved cached dataset into a health assessment |
+| `POST /api/health/purge` | `handle_health_purge_api` | Start a retention purge job with optional database repack |
 | `GET /api/device-actions` | `handle_device_actions_capabilities_api` | Return the effective global device-action policy and enabled action names |
 | `POST /api/device-actions` | `handle_device_actions_api` | Validate and start one allowed transient device diagnostic action |
 | `GET /api/device-action-jobs/{job_id}` | `handle_device_action_job_api` | Return one transient device-action job state/result |
 | `DELETE /api/device-action-jobs/{job_id}` | `handle_device_action_job_cancel_api` | Request cancellation of one transient device-action job |
 | `GET /api/device/{extAddress}` | `handle_device_get_api` | Read one static device label |
 | `PATCH /api/device/{extAddress}` | `handle_device_patch_api` | Atomically insert or update one device label |
+| `POST /api/device/{extAddress}/label-save` | `handle_device_label_save_api` | Save a label with address/EUI ownership checks and explicit conflict resolution |
 | `GET /**` | aiohttp static route | Serve `src/` assets |
 
 All browser API requests are same-origin. The server does not emit
 `Access-Control-Allow-*` headers and does not authorize CORS preflights. Health
-requests use document-relative URLs so a reverse proxy can mount the dashboard
-and API beneath one path prefix. The proxy must route that prefix to Hobat and
-preserve the dashboard/API origin.
+requests in `tdash-health.js` use document-relative URLs. Other modules use
+root-relative paths such as `/api/catalog` and `/api/data/...`; a reverse proxy
+must route the paths the dashboard actually requests on the same origin.
 
 This removes cross-origin browser authorization; it is not authentication or a
 network-access boundary. Direct HTTP clients such as `curl` and `wget` can still
 call reachable API routes, including mutation routes. Use firewall or
 authenticated reverse-proxy controls when access must be restricted.
 
-`GET /api/capabilities` inspects cached files and source availability. When no
-file is cached for OTBR CLI, OTBR REST, or Home Assistant Matter, the server
-performs a bounded reachability probe through its Python source clients; these
-probes are coalesced and cached for 60 seconds. They do not collect snapshots or
-invoke `td_cli`. `GET /api/device-actions` is separate and reports the effective
+`GET /api/capabilities` inspects cached files and source availability. Without
+usable cached files for OTBR CLI, OTBR REST, Home Assistant Matter, or Thread
+Watch, the server can run a bounded reachability probe through the Python
+source clients. Probes are coalesced and cached for 60 seconds and are
+suppressed during an active scheduler workflow. They do not collect snapshots
+or invoke `td_cli`. `GET /api/device-actions` separately reports the effective
 policy for active Ping and Reset Counters operations.
 
 Collection automation instead calls
@@ -415,6 +422,8 @@ Dashboard -> POST /api/health/process-dataset -> web server
 Operator maintenance -> td_cli health migrate-history -> verified backup + retained assessment revisions
 Operator maintenance -> td_cli health migrate --check/--apply -> schema registry + .migration-backups/
 Operator maintenance -> td_cli health prepare-history -> derived SQLite evidence
+CLI or scheduler -> td_cli health roster --sync [--apply]
+                 -> label-map address history + complete OTBR observations
 Dashboard -> GET /api/health/* -> web server -> query-only hobat_v1.db read
 Dashboard -> PATCH /api/health/roster/{device_id} -> validate revision/receipt
                  -> atomic roster + lifecycle audit + receipt + reassessment transaction
@@ -447,7 +456,18 @@ starts a collector or changes source snapshots, static labels, or observed
 facts. Same-request retries replay the committed response; stale revisions
 require a fresh detail read and confirmation. Historical assessments and
 comparisons remain immutable, while the selected current assessment may gain a
-new roster-aware revision. On eligible complete observations, the shared
+new roster-aware revision.
+
+`health roster --sync` previews changes without writing. Apply follows
+`previousExtAddresses` from the label map and can enroll a new device seen in
+both of the two newest qualifying complete collections from the same OTBR
+source. It does not auto-retire devices based on absence or use other sources'
+inventory as enrollment evidence. Moves preserve an operator-owned target
+entry. Changes, lifecycle history, and reassessment commit together. The
+scheduler runs this step after health processing in `report` or `apply` mode.
+See [Keep the roster current](thread_network_health.md#keep-the-roster-current).
+
+On eligible complete observations, the shared
 processing path stores the adjacent comparison and unique complete-only
 1/3/7/30-day interval pairs in the same SQLite transaction, subject to the
 existing 2,000-pair cap.
@@ -463,7 +483,7 @@ reuse previous non-roster findings. Shared sample-derived coverage and final
 aggregation rebuild pillar states, status/confidence and assessment identities;
 the previous coverage object is not used as a shortcut. Ordinary dataset
 processing still evaluates all rules, and automatic interval comparisons and
-their writes remain inside the existing transaction. Schema 10 adds separate
+their writes remain inside the existing transaction. Schema v10 introduced
 derived observation bodies and sample-derived comparison fragments, published
 by shared normal processing or bounded explicit `prepare-history`.
 Later transactions verify current native SQL signatures and full contracts
@@ -497,8 +517,10 @@ health thresholds, or historical evidence.
 
 The Device Roster list projection combines presence from the pinned assessment
 with network-scoped last-known fields from SQLite; list reads do not fetch
-individual device details. See [Thread Network Health](thread_network_health.md#read-api-and-dashboard)
-for the additive field and sorting contract.
+individual device details. The current schema, v11, also stores network-scoped
+roster EUI aliases separately from observed device IDs. See
+[Thread Network Health](thread_network_health.md#read-api-and-dashboard)
+for the field and sorting contract.
 
 The endpoint inventory GET pages retained assessment metadata and resolves
 defaults and interval candidates over the full history. The arbitrary pair GET
@@ -554,7 +576,7 @@ Same-origin routing does not authenticate these mutation routes. Default-on
 operation requires a trusted network or authenticated reverse proxy/firewall
 before deployment outside a trusted environment.
 
-### Data Request Flow
+## Data Request Flow
 
 ```text
 GET /api/data/{filename}
@@ -563,12 +585,12 @@ GET /api/data/{filename}
 validate safe filename and FILE_ACTION_MAP/checkpoint membership
         |
         +-- checkpoint or STATIC --> serve existing file or 404
-        |                           (Unified: validate generation or 409)
+        |                           (validate bound artifacts where required)
         |
         v
 normalize request max-age (invalid --> 400), then evaluate freshness
         |
-        +-- Cache Only and missing/stale --> explicit cache-only failure
+        +-- cache-only or scheduler gate --> serve eligible cache or error
         +-- fresh -----------------------> 200 or conditional 304
         |
         v
@@ -585,6 +607,12 @@ estimated cost, `force_async`, and `supports_checkpoint`. Only entries that
 opt in get `.partial.json` routes and checkpoint polling metadata. Those
 routes serve non-regenerating, zero-max-age files. Unified and Thread Watch
 do not opt in.
+
+`TD_ACTION_COST_FACTOR` sets the subprocess deadline for both synchronous and
+asynchronous data actions: `action_cost_s * factor`. It defaults to `1.5` and
+must be finite, at least `1.5`, and yield finite deadlines. It does not change
+the browser's catalog estimates, the synchronous/background dispatch rule,
+or timeouts inside collectors.
 
 For dynamic files, request `Cache-Control: max-age=N` overrides the configured
 age, including when the request permits an older snapshot. Nonnegative integers
@@ -611,13 +639,12 @@ registers each validated Unified row action and its declared report, outcome,
 identity, and network companions. This does not expose arbitrary raw filenames.
 
 Data responses include `Cache-Control`, `Last-Modified`, and an ETag. Ordinary
-files use mtime and size; Unified rows and companions use the verified artifact
-content digest and serve the same bytes that generation validation admitted.
-Validation precedes conditional response handling, so an invalid generation
-cannot bypass its HTTP 409 failure through revalidation. Both HTTP 200 and 304
-Unified responses retain `X-TD-Materialization-State`. `If-None-Match` takes
-precedence over `If-Modified-Since`. Static HTML/CSS/JS uses
-`Cache-Control: no-cache` so the browser revalidates it.
+files use mtime and size for the ETag; Unified and Thread Watch responses use
+the digest of the validated artifact bytes. Validation precedes conditional
+response handling, so revalidation cannot turn invalid evidence into a 304.
+Both HTTP 200 and 304 Unified responses retain `X-TD-Materialization-State`.
+`If-None-Match` takes precedence over `If-Modified-Since`. Static HTML/CSS/JS
+uses `Cache-Control: no-cache` so the browser revalidates it.
 
 Browser Cache Only sends `only-if-cached, max-age=31536000`; Direct-Refresh
 sends `no-cache`; Auto uses the remembered response max-age when available,
@@ -677,18 +704,6 @@ Health-processing requests reuse the active job for their dataset. Completion,
 cancellation, and expiry release a dataset's deduplication index only when it
 still belongs to that job, so an older job cannot remove a newer job's entry.
 
-The server-hosted scheduler creates one generic `scheduler` job per chain.
-It reserves the existing source locks in sorted order, including `thread-watch`.
-In `apply` mode its label step also takes the `device-label` lock, so it cannot
-overlap a dashboard label save. From admission through
-cleanup, ordinary data reads use cache irrespective of age and explicit
-refreshes return JSON 409; a queued pre-admission refresh also cannot start
-afterward. The generic cancel path reaps the active child before the owner guard
-is released on shutdown. Scheduler status and last-run state are independent of
-generic job retention. The manual Health Purge action uses a generic `health`
-job and the same health lock for purge and optional repack; it does not start
-collection or alter the schedule.
-
 The unified `/api/jobs` resource projects only `running` and `cancelling`
 records from the generic and device-action registries. Stable kind and source
 metadata lives on status records rather than transient runtime handles. The
@@ -704,11 +719,50 @@ Listing and bulk cancellation are server-wide administrative operations. The
 same-origin browser model is not authentication; deployments outside a trusted
 network require an authenticated reverse proxy or equivalent access control.
 
+## Scheduler and Database Maintenance
+
+[td_scheduler.py](../src/td_scheduler.py) owns local-calendar slots and durable
+claims; [td_scheduler_workflow.py](../src/td_scheduler_workflow.py) owns the
+ordered CLI steps. The timer is off by default. When enabled, it defaults to
+04:25 local time and requires a target Extended PAN ID. An API-requested quick
+run skips selected OTBR diagnostics; it does not change the timed workflow.
+Pause is runtime-only and does not cancel active work. See
+[scheduler setup and retention](../README.md#nightly-optional-scheduler).
+
+Collection and import run first. If label mode is `report` or `apply`, the
+workflow also probes optional Thread Watch and maintains labels just before
+`merge-dataset`. Unified builds and health processing follow; roster sync
+runs after health processing in those same label modes. Scheduled purge
+requires successful health processing, not successful roster sync. The
+monthly repack runs only after a successful scheduled purge.
+
+The server creates one generic `scheduler` job per chain and reserves the
+existing source locks in sorted order, including `thread-watch`. The label
+step takes the `device-label` lock when applying changes. From admission
+through cleanup, ordinary data requests use existing cache irrespective of
+age; validation for bound artifacts still applies. Explicit refreshes,
+health-processing POSTs, and device-action POSTs return JSON 409. A queued
+pre-admission refresh cannot start after the workflow begins. Scheduler status
+and last-run state are independent of generic job retention. Shutdown waits
+for bounded cancellation cleanup before releasing the scheduler owner lock.
+
+System's Database tab reads the retention period from `GET /api/scheduler`.
+After review it posts a JSON `repack` boolean to `/api/health/purge` and polls
+the returned generic health job. Purge and optional repack share the `health`
+lock and are mutually exclusive with a scheduler run. Manual maintenance can
+run with the timer off; it neither collects nor changes the schedule.
+Cancellation cannot undo committed work, and a lost response is not proof
+that maintenance did not run.
+
 ## Progressive Checkpoints
 
 Long collectors can atomically replace a sibling `.partial.json` file while
 the final snapshot is still being built. Job polling returns checkpoint
-metadata when a checkpoint exists.
+metadata when the action opts in and a checkpoint exists. OTBR CLI
+`networkdiag fetch-all` can publish aggregate previews between multicast
+attempts, before unicast completes. The preview uses the final collector's
+identity collision rules and skips unchanged payloads. REST bulk diagnostics
+can likewise publish [multicast-stage previews](#rest-collection-evidence-and-cached-qualification).
 
 `tdash-dataset.js` tracks the active fetch session and each job ID. When a newer
 checkpoint is reported it:
@@ -758,6 +812,12 @@ If an update fails, an ordinary load serves the saved map and the server logs a
 warning. An explicit refresh, or a load with no saved map, returns the error. If
 the update finds no devices and there is no map, the response is 404. The server
 passes `TD_SCHEDULER_DEVICE_LABEL_MAX_AGE_SECONDS` as the sighting age limit.
+
+When enrichment is on, the browser overlays saved labels on display copies,
+not on cached snapshots. A primary or unambiguous previous-address match
+takes precedence; otherwise the browser can use an unambiguous EUI match.
+The label map and its indexes do not change dataset-row identity or roster
+state.
 
 Map refreshes, `PATCH`, label saves, and the nightly label step in `apply` mode
 share the `device-label` source lock. They cannot run at the same time in one
@@ -835,7 +895,7 @@ reload fails, the UI distinguishes a saved write from a refresh failure.
 | Status | `tdash-view-status.js` | Active-view status ownership and suppression of stale publishers |
 | Styling | `tdash.css`, `tdash-constants.js` | Responsive layout, controls, palettes, node/edge styles, and vis options |
 
-## Browser Activity and Jobs
+## Browser Activity, Server Logs, and Jobs
 
 Most browser API requests use `trackedFetch()`. Ordinary tracked calls record
 a start and one terminal event; polling calls can be silent and their owning
@@ -855,6 +915,18 @@ and monotonic request version prevent hidden or stale responses from replacing
 the current table. Neither activity entries nor transient server job records
 are written to `data/`.
 
+System's Logs tab shows this in-memory browser activity, not the Python log
+files. [td_logging.py](../src/td_logging.py) writes separate redacted routine
+logs in the effective data directory by default: `td-cli.log` for CLI
+invocations (including web actions) and `td-web-server.log` for the server.
+`TD_LOG_TO_FILE=0` disables routine file logging.
+The server queues file writes off the event loop; direct JSON stdout and
+stderr progress are not mirrored. The active files and their `.1` rotations
+are excluded from static serving and data-directory backups. The standalone
+[capture launcher](../src/td_capture.py) is opt-in and records capped raw
+streams in a private temporary directory; it is not a dashboard log API.
+See [Routine logs](codebase_datadirectory.md#routine-logs).
+
 ## Dataset Assembly
 
 At startup, `tdash-ui.js` fetches `/api/catalog` first, then
@@ -870,7 +942,9 @@ of the selected catalog, not independent declarations.
 explicit canonical recipe lookup. Unified availability uses validated
 `cached`/`buildableFromCache` flags, so a source can still offer its Unified
 product while live collection is unavailable.
-Startup populates these controls but does not load a dataset until Sync.
+Startup populates these controls but does not load a dataset until Sync. It
+can load the static label map if capabilities advertise a cached one; that
+separate request follows the [label-map cache policy](#loading-the-label-map).
 
 After editing the manifest, run `python3 script/build_dataset_catalog.py` to
 regenerate the bundled fallback and restart the server. The manifest is the
@@ -920,14 +994,15 @@ filename. The browser resolver does not rewrite payloads or cache files; see
 [Merge Thread Device Information](merge_thread_device_info.md#ftd-and-reed-capability)
 for the decision contract and exclusions.
 
-On Sync, `tdash-dataset.js` `loadDataset()` starts per-file requests concurrently and uses
-`Promise.allSettled` so successful files can still produce a partial result when
-another file fails or is cancelled. `buildDatasetRows()` is the pure assembly
-boundary: it applies the selected row extractor, merge strategy, and canonical
-output normalization while preserving source indexes. It then calls
-`buildDeviceProjections()` in `tdash-device-projection.js` once per assembled
-dataset. `tdash-adaptors.js` `runAdaptor()` dispatches the selected recipe to
-the source adaptor, which emits through `tdash-adaptor-model.js`.
+On Sync, `loadDataset()` starts required and optional per-file requests
+concurrently and uses `Promise.allSettled` to keep successful responses when
+other files fail. All required finals must load to replace the accepted
+dataset; cancellation follows the separate preview path. `buildDatasetRows()`
+is the pure assembly boundary: it applies the selected row extractor, merge
+strategy, and canonical output normalization while preserving source indexes.
+The loader computes `buildDeviceProjections()` for each assembled final or
+preview. At the rendering boundary `runAdaptor()` dispatches the recipe to its
+source adaptor, which emits through the shared adaptor model.
 
 The three browser merge strategies are:
 
@@ -998,6 +1073,10 @@ indexes nodes and relationships and computes visibility without directly
 mutating vis-network objects. The renderer applies the result, manages network
 lifecycle, restores search styling, and publishes device selections.
 
+Eve routes and child links can reference devices without a standalone row.
+The adaptor retains these endpoints and uses their generated node records as
+fallback details; nodes with source rows retain their source details.
+
 `projectTopologySelection()` derives presentation-only edge patches from
 theme-resolved, profile-constrained base styles, visible relationships, and
 current selection intent. Ordinary single-node inspection retains incident LQ
@@ -1022,10 +1101,16 @@ duplicate edge calls fill only missing finite metrics from the same endpoint
 direction. Missing measurements remain unavailable; source rows and
 detail/index records are not mutated.
 
+The renderer builds node and edge hover popovers from the emitted presentation.
+Edge popovers display the available LQI and latest RSSI, including zero when
+reported, with decorative indicators alongside numeric quality values. They
+show unavailable LQI as `n/a` rather than deriving a measurement from style.
+
 Layout selection supports automatic and manual profiles. Extracted layout
 helpers provide deterministic mesh tree, ring/star, compact, hub-spoke, and
-hybrid seed positions; vis-network physics can then refine the result according
-to the active profile.
+hybrid seed positions; vis-network physics can then refine the result. Auto
+uses the selected catalog recipe's `defaultPhysicsProfile` when available;
+mesh-tree profiles are manual-only, with Auto falling back to Mesh Baseline.
 
 ## Tables, Search, Filters, and Details
 
