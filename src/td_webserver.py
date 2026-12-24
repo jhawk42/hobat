@@ -17,11 +17,11 @@ import unicodedata
 from pathlib import Path
 from typing import Sequence
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 
 import aiohttp.web
 
-from td_health_manifest import HealthManifestError, load_health_manifest
+from td_health_manifest import HealthManifestError
 from td_dataset_catalog import load_dataset_catalog
 
 
@@ -38,7 +38,6 @@ if __name__ == "__main__":
 
 
 from td_health_read import (
-    DEFAULT_PAGE_SIZE,
     DEFAULT_TABLE_PAGE_SIZE,
     MAX_PAGE_SIZE,
     HealthBusyError,
@@ -47,7 +46,7 @@ from td_health_read import (
     HealthUnavailableError,
     TDHealthReadService,
 )
-from td_health_observation_store import HOBAT_DATABASE_FILENAME, HealthStoreFutureSchemaError
+from td_health_observation_store import HOBAT_DATABASE_FILENAME, HealthStoreError
 from td_device_actions import (
     ACTION_OTBR_RESET,
     DeviceActionError,
@@ -812,6 +811,8 @@ def _clear_job_runtime(job_id: str) -> None:
 _job_registry: dict[str, JobStatus] = {}
 
 _health_job_id_by_dataset: dict[str, str] = {}
+# The job key of a check, which covers the whole network rather than one dataset.
+_HEALTH_CHECK_JOB = "network"
 
 
 def _release_health_job_index(dataset: str, job_id: str) -> None:
@@ -2075,79 +2076,43 @@ async def _health_service_call(request: aiohttp.web.Request, method: str, **kwar
         raise aiohttp.web.HTTPInternalServerError(reason="Health store read failed") from exc
 
 
-async def handle_health_comparisons_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    network_id = request.query.get("network")
-    dataset_id = request.query.get("dataset")
-    if not network_id or not dataset_id:
-        raise aiohttp.web.HTTPBadRequest(reason="network and dataset are required")
-    result = await _health_service_call(
-        request, "comparisons", network_id=network_id, dataset_id=dataset_id,
-        limit=_health_page_value(request.query.get("limit"), name="limit", default=DEFAULT_PAGE_SIZE),
-        offset=_health_page_value(request.query.get("offset"), name="offset", default=0),
-    )
-    return _health_json_response(result)
+def _health_check_id(request: aiohttp.web.Request) -> str | None:
+    check_id = request.query.get("check")
+    if check_id is not None and not (check_id.startswith("observation:") and len(check_id) <= 200):
+        raise aiohttp.web.HTTPBadRequest(reason="check is invalid")
+    return check_id
 
 
-async def handle_health_comparison_endpoints_api(
-    request: aiohttp.web.Request,
+async def _network_health_response(
+    request: aiohttp.web.Request, method: str, **kwargs,
 ) -> aiohttp.web.Response:
-    network_id = request.query.get("network")
-    dataset_id = request.query.get("dataset")
-    side = request.query.get("side")
-    if not network_id or not dataset_id or side not in ("before", "after"):
-        raise aiohttp.web.HTTPBadRequest(
-            reason="network, dataset, and side=before|after are required"
-        )
-    after_assessment_id = request.query.get("after")
-    if side == "before" and not after_assessment_id:
-        raise aiohttp.web.HTTPBadRequest(reason="after is required for the before side")
-    if side == "after" and after_assessment_id:
-        raise aiohttp.web.HTTPBadRequest(reason="after is only valid for the before side")
-    result = await _health_service_call(
-        request, "comparison_endpoints", network_id=network_id, dataset_id=dataset_id,
-        side=side,
-        limit=_health_page_value(request.query.get("limit"), name="limit", default=DEFAULT_PAGE_SIZE),
-        offset=_health_page_value(request.query.get("offset"), name="offset", default=0),
-        after_assessment_id=after_assessment_id,
-        selected_assessment_id=request.query.get("selected"),
+    network_id = await _health_service_call(
+        request, "health_network", network_id=request.query.get("network"),
     )
-    return _health_json_response(result)
-
-
-async def handle_health_comparison_pair_api(
-    request: aiohttp.web.Request,
-) -> aiohttp.web.Response:
-    network_id = request.query.get("network")
-    dataset_id = request.query.get("dataset")
-    before_assessment_id = request.query.get("before")
-    after_assessment_id = request.query.get("after")
-    if not all((network_id, dataset_id, before_assessment_id, after_assessment_id)):
-        raise aiohttp.web.HTTPBadRequest(
-            reason="network, dataset, before, and after are required"
-        )
-    from td_health_read import COMPARISON_RESULTS, COMPARISON_SCOPES, COMPARISON_SORTS
-
-    scope = request.query.get("scope", "all")
-    result_filter = request.query.get("result", "all")
-    search = request.query.get("q", "")
-    sort = request.query.get("sort", "subject")
-    direction = request.query.get("direction", "ascending")
-    if (scope not in ("all", *COMPARISON_SCOPES)
-            or result_filter not in ("all", *COMPARISON_RESULTS)
-            or len(search) > 120 or sort not in COMPARISON_SORTS
-            or direction not in ("ascending", "descending")):
-        raise aiohttp.web.HTTPBadRequest(reason="Invalid comparison filter or order")
-    result = await _health_service_call(
-        request, "comparison_pair", network_id=network_id, dataset_id=dataset_id,
-        before_assessment_id=before_assessment_id, after_assessment_id=after_assessment_id,
-        limit=_health_table_page_value(request.query.get("limit")),
-        offset=_health_page_value(request.query.get("offset"), name="offset", default=0),
-        scope=scope, result=result_filter, q=search, sort=sort,
-        direction=direction,
+    return _health_json_response(
+        await _health_service_call(request, method, network_id=network_id, **kwargs)
     )
-    if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Assessment endpoint not found")
-    return _health_json_response(result)
+
+
+async def handle_health_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
+    """GET the network rating, items and weak links of the newest or one stored check."""
+    return await _network_health_response(request, "health", check_id=_health_check_id(request))
+
+
+async def handle_health_changes_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
+    """GET what changed since the night before a check."""
+    return await _network_health_response(
+        request, "health_changes", check_id=_health_check_id(request),
+    )
+
+
+async def handle_health_checks_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
+    """GET the stored checks, newest first."""
+    network_id = await _health_service_call(
+        request, "health_network", network_id=request.query.get("network"),
+    )
+    checks = await _health_service_call(request, "health_checks", network_id=network_id)
+    return _health_json_response({"schemaVersion": 1, "networkId": network_id, "checks": checks})
 
 
 async def handle_health_roster_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
@@ -2169,7 +2134,8 @@ async def handle_health_roster_api(request: aiohttp.web.Request) -> aiohttp.web.
         request, "roster", network_id=network_id,
         limit=_health_table_page_value(request.query.get("limit")),
         offset=_health_page_value(request.query.get("offset"), name="offset", default=0),
-        assessment_id=request.query.get("assessment"), q=search, presence=presence,
+        check_id=_health_check_id(request),
+        q=search, presence=presence,
         roster_state=roster_state, sort=sort, direction=direction,
     )
     return _health_json_response(result)
@@ -2182,7 +2148,7 @@ async def handle_health_roster_device_api(request: aiohttp.web.Request) -> aioht
         raise aiohttp.web.HTTPBadRequest(reason="network and canonical device ID are required")
     result = await _health_service_call(
         request, "roster_device", network_id=network_id, device_id=device_id,
-        assessment_id=request.query.get("assessment"),
+        check_id=_health_check_id(request),
     )
     if result is None:
         raise aiohttp.web.HTTPNotFound(reason="Roster device not found")
@@ -2223,7 +2189,9 @@ async def handle_health_roster_device_patch_api(
         "enroll", "mark-offline", "clear-offline", "retire", "unretire",
     }:
         raise aiohttp.web.HTTPBadRequest(reason="unsupported roster action")
-    allowed = {"action", "requestId", "expectedRevision", "contextAssessmentId", "reason"}
+    allowed = {
+        "action", "requestId", "expectedRevision", "contextCheckId", "reason",
+    }
     if action == "enroll":
         allowed.add("deviceLabel")
     if set(payload) - allowed or not {"action", "requestId", "expectedRevision"} <= set(payload):
@@ -2237,13 +2205,13 @@ async def handle_health_roster_device_patch_api(
     expected_revision = payload["expectedRevision"]
     if type(expected_revision) is not int or expected_revision < 0:
         raise aiohttp.web.HTTPBadRequest(reason="expectedRevision must be a non-negative integer")
-    context_assessment_id = payload.get("contextAssessmentId")
-    if context_assessment_id is not None and (
-        not isinstance(context_assessment_id, str)
-        or not context_assessment_id.startswith("assessment:")
-        or len(context_assessment_id) > 200
+    context_check_id = payload.get("contextCheckId")
+    if context_check_id is not None and (
+        not isinstance(context_check_id, str)
+        or not context_check_id.startswith("observation:")
+        or len(context_check_id) > 200
     ):
-        raise aiohttp.web.HTTPBadRequest(reason="contextAssessmentId is invalid")
+        raise aiohttp.web.HTTPBadRequest(reason="contextCheckId is invalid")
     device_label = None
     if "deviceLabel" in payload:
         try:
@@ -2270,20 +2238,13 @@ async def handle_health_roster_device_patch_api(
             RosterMutationNotFoundError,
             apply_browser_roster_action,
         )
-        from td_health_sqlite import (
-            ReassessmentBaselineUnavailable, SCHEMA_VERSION, SQLiteHealthStore,
-        )
+        from td_health_sqlite import SQLiteHealthStore
 
         def mutate():
-            store = SQLiteHealthStore(database_path)
-            if store.store_capabilities()["schemaVersion"] < SCHEMA_VERSION:
-                raise sqlite3.DatabaseError("Health store schema migration is incomplete")
-            if store.store_capabilities()["schemaVersion"] < 6:
-                raise sqlite3.DatabaseError("Health store lacks roster mutation support")
             return apply_browser_roster_action(
-                store, network_id=network_id, device_id=device_id, action=action,
+                SQLiteHealthStore(database_path), network_id=network_id, device_id=device_id, action=action,
                 request_id=request_id, expected_revision=expected_revision,
-                context_assessment_id=context_assessment_id,
+                context_check_id=context_check_id,
                 device_label=device_label, reason=reason,
             )
 
@@ -2295,10 +2256,9 @@ async def handle_health_roster_device_patch_api(
         raise aiohttp.web.HTTPConflict(reason=reason) from exc
     except RosterMutationNotFoundError as exc:
         raise aiohttp.web.HTTPNotFound(reason=str(exc)) from exc
-    except HealthStoreFutureSchemaError as exc:
+    except HealthStoreError as exc:
+        # A newer database, or an upgrade that could not finish. Nothing was changed.
         raise aiohttp.web.HTTPServiceUnavailable(reason=str(exc)) from exc
-    except ReassessmentBaselineUnavailable as exc:
-        raise aiohttp.web.HTTPConflict(reason=str(exc)) from exc
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower() or "busy" in str(exc).lower():
             raise aiohttp.web.HTTPServiceUnavailable(
@@ -2314,126 +2274,19 @@ async def handle_health_roster_device_patch_api(
     )
 
 
-async def handle_health_comparison_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    comparison_id = request.match_info.get("comparison_id", "")
-    if not comparison_id.startswith("comparison:"):
-        raise aiohttp.web.HTTPBadRequest(reason="invalid comparison ID")
-    from td_health_read import COMPARISON_RESULTS, COMPARISON_SCOPES, COMPARISON_SORTS
-
-    scope = request.query.get("scope", "all")
-    result_filter = request.query.get("result", "all")
-    search = request.query.get("q", "")
-    sort = request.query.get("sort", "subject")
-    direction = request.query.get("direction", "ascending")
-    if (scope not in ("all", *COMPARISON_SCOPES)
-            or result_filter not in ("all", *COMPARISON_RESULTS)
-            or len(search) > 120 or sort not in COMPARISON_SORTS
-            or direction not in ("ascending", "descending")):
-        raise aiohttp.web.HTTPBadRequest(reason="Invalid comparison filter or order")
-    result = await _health_service_call(
-        request, "comparison", comparison_id=comparison_id,
-        limit=_health_table_page_value(request.query.get("limit")),
-        offset=_health_page_value(request.query.get("offset"), name="offset", default=0),
-        scope=scope, result=result_filter, q=search, sort=sort,
-        direction=direction,
-    )
-    if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Comparison not found")
-    return _health_json_response(result)
-
-
-async def handle_health_summary_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    dataset_id = request.query.get("dataset")
-    if not dataset_id:
-        raise aiohttp.web.HTTPBadRequest(reason="dataset is required")
-    result = await _health_service_call(
-        request,
-        "assessment",
-        dataset_id=dataset_id,
-        network_id=request.query.get("network"),
-        assessment_id=request.query.get("assessment"),
-        grouped=True,
-    )
-    if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Health assessment not found")
-    return _health_json_response(result)
-
-
-async def handle_health_findings_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    assessment_id = request.query.get("assessment")
-    if not assessment_id:
-        raise aiohttp.web.HTTPBadRequest(reason="assessment is required")
-    status = request.query.get("status")
-    if status is not None and status not in {"strong", "moderate", "poor", "unknown"}:
-        raise aiohttp.web.HTTPBadRequest(reason="invalid status")
-    scope = request.query.get("scope")
-    if scope is not None and scope not in {"network", "device", "relationship"}:
-        raise aiohttp.web.HTTPBadRequest(reason="invalid scope")
-    device_id = request.query.get("device")
-    if device_id is not None and not device_id.startswith("extaddr:"):
-        raise aiohttp.web.HTTPBadRequest(reason="device must be a canonical extaddr identity")
-    limit = _health_page_value(request.query.get("limit"), name="limit", default=MAX_PAGE_SIZE)
-    offset = _health_page_value(request.query.get("offset"), name="offset", default=0)
-    grouped = request.query.get("grouped", "true").lower() != "false"
-    result = await _health_service_call(
-        request,
-        "assessment",
-        assessment_id=assessment_id,
-        grouped=grouped,
-        status=status,
-        scope=scope,
-        device_id=device_id,
-        limit=limit,
-        offset=offset,
-    )
-    if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Health assessment not found")
-    return _health_json_response(result)
-
-
 async def handle_health_device_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    assessment_id = request.query.get("assessment")
-    if not assessment_id:
-        raise aiohttp.web.HTTPBadRequest(reason="assessment is required")
     device_id = request.match_info.get("device_id", "")
     if not device_id.startswith("extaddr:"):
         raise aiohttp.web.HTTPBadRequest(reason="device_id must be canonical extaddr identity")
+    network_id = await _health_service_call(
+        request, "health_network", network_id=request.query.get("network"),
+    )
     result = await _health_service_call(
-        request, "device", assessment_id=assessment_id, device_id=device_id
+        request, "health_device", network_id=network_id, device_id=device_id,
+        check_id=_health_check_id(request),
     )
     if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Device assessment not found")
-    return _health_json_response(result)
-
-
-async def handle_health_observations_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    limit = _health_page_value(
-        request.query.get("limit"), name="limit", default=DEFAULT_PAGE_SIZE
-    )
-    offset = _health_page_value(
-        request.query.get("offset"), name="offset", default=0
-    )
-    result = await _health_service_call(
-        request,
-        "observations",
-        network_id=request.query.get("network"),
-        limit=limit,
-        offset=offset,
-    )
-    return _health_json_response(result)
-
-
-async def handle_health_latest_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    result = await _health_service_call(
-        request,
-        "assessment",
-        dataset_id=request.query.get("dataset"),
-        network_id=request.query.get("network"),
-        assessment_id=None,
-        grouped=True,
-    )
-    if result is None:
-        raise aiohttp.web.HTTPNotFound(reason="Health assessment not found")
+        raise aiohttp.web.HTTPNotFound(reason="Device not found in this check")
     return _health_json_response(result)
 
 
@@ -2443,27 +2296,39 @@ async def handle_health_capabilities_api(request: aiohttp.web.Request) -> aiohtt
     )
 
 
-async def handle_health_process_dataset_api(
-    request: aiohttp.web.Request,
-) -> aiohttp.web.Response:
-    """POST a bounded, cache-only health processing task for one dataset."""
+async def handle_health_process_api(request: aiohttp.web.Request) -> aiohttp.web.Response:
+    """POST a cache-only task that stores one check for the network."""
+    if request.content_type != "application/json":
+        raise aiohttp.web.HTTPUnsupportedMediaType(reason="Content-Type must be application/json")
     try:
         payload = await request.json()
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise aiohttp.web.HTTPBadRequest(reason="malformed JSON body") from exc
-    if not isinstance(payload, dict) or set(payload) != {"dataset"}:
-        raise aiohttp.web.HTTPBadRequest(reason="JSON body must contain only dataset")
-    dataset_id = payload.get("dataset")
-    if not isinstance(dataset_id, str) or not dataset_id:
-        raise aiohttp.web.HTTPBadRequest(reason="dataset must be a non-empty string")
-    if dataset_id not in load_health_manifest().datasets:
-        raise aiohttp.web.HTTPBadRequest(reason="dataset is not health eligible")
-    scheduler = request.app.get(TD_SCHEDULER_APP_KEY)
+    if payload != {}:
+        raise aiohttp.web.HTTPBadRequest(reason="JSON body must be an empty object")
+    return _accept_health_job(
+        request.app, key=_HEALTH_CHECK_JOB, task="health-process",
+        arguments=["health", "process", "--json"],
+        project=lambda result: {
+            "checkId": str(result["checkId"]), "created": bool(result["created"]),
+        },
+        # The nightly run takes its locks in this order too.
+        # Long enough for the first run after an update, which can upgrade the database.
+        locks=("health", "unify-dataset"), timeout_s=900,
+    )
+
+
+def _accept_health_job(
+    app: aiohttp.web.Application, *, key: str, task: str, arguments: list[str],
+    project: Callable[[dict], dict], locks: tuple[str, ...], timeout_s: int,
+) -> aiohttp.web.Response:
+    """Start one health command, or join the one already running under the same key."""
+    scheduler = app.get(TD_SCHEDULER_APP_KEY)
     if _refresh_blocked(scheduler):
         return _nightly_conflict()
     epoch = scheduler.admission_epoch if scheduler else None
 
-    existing_job_id = _health_job_id_by_dataset.get(dataset_id)
+    existing_job_id = _health_job_id_by_dataset.get(key)
     existing_job = _job_registry.get(existing_job_id) if existing_job_id else None
     if existing_job is not None and existing_job.status in {
         JOB_STATUS_RUNNING, JOB_STATUS_CANCELLING,
@@ -2477,19 +2342,20 @@ async def handle_health_process_dataset_api(
             status=JOB_STATUS_RUNNING,
             kind="health",
             source="health",
-            task="health-process-dataset",
-            dataset=dataset_id,
+            task=task,
+            dataset=key,
         )
         _job_registry[job_id] = job
-        _health_job_id_by_dataset[dataset_id] = job_id
+        _health_job_id_by_dataset[key] = job_id
 
         async def _run_health_job(
             jid: str = job_id,
-            dataset: str = dataset_id,
-            ddir: Path = request.app[TD_DATA_DIR_APP_KEY],
+            ddir: Path = app[TD_DATA_DIR_APP_KEY],
         ) -> None:
             try:
-                async with _get_source_lock("health"):
+                async with AsyncExitStack() as held:
+                    for name in locks:
+                        await held.enter_async_context(_get_source_lock(name))
                     current_job = _job_registry.get(jid)
                     if current_job is None:
                         return
@@ -2501,9 +2367,9 @@ async def handle_health_process_dataset_api(
                         current_job.detail = _NIGHTLY_REFRESH_CONFLICT
                         return
                     exit_code, stdout, _stderr, _elapsed = await run_device_action_cli(
-                        ["health", "process-dataset", "--dataset", dataset, "--allow-partial", "--json"],
+                        arguments,
                         ddir,
-                        timeout_s=60,
+                        timeout_s=timeout_s,
                         output_limit_bytes=_HEALTH_PROCESS_OUTPUT_LIMIT_BYTES,
                         on_process_started=lambda process: _set_job_runtime_process(jid, process),
                         on_process_ended=lambda: _set_job_runtime_process(jid, None),
@@ -2517,10 +2383,7 @@ async def handle_health_process_dataset_api(
                         result = json.loads(stdout.decode("utf-8"))
                         if not isinstance(result, dict):
                             raise ValueError("health command returned an invalid result")
-                        current_job.result = {
-                            "assessmentCreated": bool(result.get("assessmentCreated")),
-                            "observationCreated": bool(result.get("observationCreated")),
-                        }
+                        current_job.result = project(result)
                         current_job.status = JOB_STATUS_DONE
                     else:
                         current_job.status = JOB_STATUS_ERROR
@@ -2536,15 +2399,15 @@ async def handle_health_process_dataset_api(
                     current_job.status = JOB_STATUS_ERROR
                     current_job.detail = f"{type(exc).__name__}: {exc}"[:512]
             finally:
-                _release_health_job_index(dataset, jid)
+                _release_health_job_index(key, jid)
 
-        task = asyncio.create_task(_run_health_job())
+        worker = asyncio.create_task(_run_health_job())
         _job_runtime_registry[job_id] = JobRuntime(
-            job_id=job_id, filename="", source="health", task=task,
+            job_id=job_id, filename="", source="health", task=worker,
         )
-        _job_id_by_task[task] = job_id
-        _background_tasks.add(task)
-        task.add_done_callback(_on_background_task_done)
+        _job_id_by_task[worker] = job_id
+        _background_tasks.add(worker)
+        worker.add_done_callback(_on_background_task_done)
 
     return aiohttp.web.json_response(
         _build_job_poll_body(job) | {"job_id": job.job_id},
@@ -3565,24 +3428,17 @@ def _run_server(
     app.router.add_get("/api/device/{extAddress}", handle_device_get_api)
     app.router.add_patch("/api/device/{extAddress}", handle_device_patch_api)
     app.router.add_post("/api/device/{extAddress}/label-save", handle_device_label_save_api)
-    app.router.add_get("/api/health/summary", handle_health_summary_api)
-    app.router.add_get("/api/health/findings", handle_health_findings_api)
+    app.router.add_get("/api/health", handle_health_api)
+    app.router.add_get("/api/health/changes", handle_health_changes_api)
+    app.router.add_get("/api/health/checks", handle_health_checks_api)
+    app.router.add_post("/api/health/process", handle_health_process_api)
     app.router.add_get("/api/health/devices/{device_id}", handle_health_device_api)
-    app.router.add_get("/api/health/observations", handle_health_observations_api)
-    app.router.add_get(
-        "/api/health/comparison-endpoints", handle_health_comparison_endpoints_api
-    )
-    app.router.add_get("/api/health/comparison", handle_health_comparison_pair_api)
-    app.router.add_get("/api/health/comparisons", handle_health_comparisons_api)
-    app.router.add_get("/api/health/comparisons/{comparison_id}", handle_health_comparison_api)
     app.router.add_get("/api/health/roster", handle_health_roster_api)
     app.router.add_get("/api/health/roster/{device_id}", handle_health_roster_device_api)
     app.router.add_patch(
         "/api/health/roster/{device_id}", handle_health_roster_device_patch_api
     )
-    app.router.add_get("/api/health/latest", handle_health_latest_api)
     app.router.add_get("/api/health/capabilities", handle_health_capabilities_api)
-    app.router.add_post("/api/health/process-dataset", handle_health_process_dataset_api)
     app.router.add_post("/api/health/purge", handle_health_purge_api)
     # Serve all static assets (HTML, JS, CSS, …) from the src/ directory.
     app.router.add_static(

@@ -21,7 +21,6 @@ BEHAVIOR_IDS = (
     "panel-functions",
     "panel-workspace",
     "panel-context-details",
-    "health-finding-details",
     "panel-home",
     "device-status",
     "btn-device-status-close",
@@ -50,14 +49,17 @@ BEHAVIOR_IDS = (
     "health-insights-summary",
     "health-insights-navigation",
     "health-insights-tabs",
-    "health-findings-count",
+    "health-attention-count",
+    "health-changes-count",
     "health-roster-count",
-    "health-tab-findings",
-    "health-tab-comparison",
+    "health-tab-attention",
+    "health-tab-changes",
     "health-tab-roster",
-    "health-panel-findings",
-    "health-panel-comparison",
+    "health-panel-attention",
+    "health-panel-changes",
     "health-panel-roster",
+    "health-night",
+    "btn-health-process",
     "view-settings",
     "view-operations",
     "device-details",
@@ -515,14 +517,12 @@ def test_semantic_layout_and_workspace_hierarchy() -> None:
     assert parser.parent_by_id["btn-more-info"] == "panel-view"
     assert parser.parent_by_id["chk-auto-view"] == "overview-settings-section"
     assert parser.parent_by_id["device-details"] == "panel-context-details"
-    assert parser.parent_by_id["health-finding-details"] == "panel-context-details"
     assert parser.parent_by_id["topology-view"] == "topology-canvas-wrap"
 
 
 def test_table_sorting_and_health_resets_are_application_owned_and_scoped() -> None:
     html = _read_text(HTML)
     table_js = (REPO_ROOT / "src" / "js" / "tdash-table-renderer.js").read_text(encoding="utf-8")
-    health_js = (REPO_ROOT / "src" / "js" / "tdash-health.js").read_text(encoding="utf-8")
     ui_js = _read_text(UI_JS)
 
     assert "sortable.min.js" not in html
@@ -530,25 +530,19 @@ def test_table_sorting_and_health_resets_are_application_owned_and_scoped() -> N
     assert "Sortable.init" not in table_js
     assert "button.className = \"table-sort-button\"" in table_js
     assert "tableIdentitySortKey" in table_js
-    assert 'id="health-findings-sort"' in html
     assert 'id="btn-health-roster-reset"' in html
-    assert '<label for="health-roster-search">Search name or canonical device ID' in html
-    assert 'addEventListener("click", resetHealthFindings)' in ui_js
     assert 'addEventListener("click", resetHealthRoster)' in ui_js
-    assert "updateSavedFindingNavigationContext();" in ui_js
-    assert "updateSavedRosterNavigationContext();" in ui_js
-    assert "attributed finding" in health_js
 
 
-def test_health_insights_comparison_is_an_ordered_peer_tab() -> None:
+def test_health_tabs_are_ordered_and_name_their_panels() -> None:
     parser = _IdParentParser()
     html = _read_text(HTML)
     ui_text = _read_text(UI_JS)
     parser.feed(html)
 
     tabs = [
-        ("health-tab-findings", "health-panel-findings"),
-        ("health-tab-comparison", "health-panel-comparison"),
+        ("health-tab-attention", "health-panel-attention"),
+        ("health-tab-changes", "health-panel-changes"),
         ("health-tab-roster", "health-panel-roster"),
     ]
     assert [html.index(f'id="{button_id}"') for button_id, _ in tabs] == sorted(
@@ -559,18 +553,12 @@ def test_health_insights_comparison_is_an_ordered_peer_tab() -> None:
         assert parser.attributes_by_id[button_id]["aria-controls"] == panel_id
         assert parser.attributes_by_id[panel_id]["role"] == "tabpanel"
         assert parser.attributes_by_id[panel_id]["aria-labelledby"] == button_id
-    assert parser.parent_by_id["health-comparison"] == "health-panel-comparison"
-    assert parser.attributes_by_id["health-tab-findings"]["aria-selected"] == "true"
-    assert parser.attributes_by_id["health-tab-findings"]["tabindex"] == "0"
-    assert parser.attributes_by_id["health-tab-comparison"]["aria-selected"] == "false"
+    assert parser.attributes_by_id["health-tab-attention"]["aria-selected"] == "true"
+    assert parser.attributes_by_id["health-tab-attention"]["tabindex"] == "0"
+    assert parser.attributes_by_id["health-tab-changes"]["aria-selected"] == "false"
     assert parser.attributes_by_id["health-tab-roster"]["aria-selected"] == "false"
-    assert 'id="health-mode-switch"' not in html
-    assert 'id="health-mode-snapshot"' not in html
-    assert 'id="health-mode-comparison"' not in html
     assert 'const HEALTH_INSIGHTS_TABS = [' in ui_text
     assert 'let healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;' in ui_text
-    assert 'healthInsightsTab === "comparison" && currentView === "insights"' in ui_text
-    assert "ensureHealthComparisonLoaded();" in ui_text
 
 
 def test_health_insights_toolbar_icon_preserves_panel_ownership() -> None:
@@ -587,12 +575,11 @@ def test_health_insights_toolbar_icon_preserves_panel_ownership() -> None:
         assert not parser.inside_health_insights_sticky_by_id[element_id]
         assert not parser.inside_health_insights_workspace_by_id[element_id]
         assert parser.parent_by_id[element_id] == parent_id
-    assert parser.inside_health_insights_workspace_by_id["health-panel-findings"]
-    assert parser.inside_health_insights_workspace_by_id["health-panel-comparison"]
+    assert parser.inside_health_insights_workspace_by_id["health-panel-attention"]
+    assert parser.inside_health_insights_workspace_by_id["health-panel-changes"]
     assert parser.inside_health_insights_workspace_by_id["health-panel-roster"]
-    assert "hidden" in parser.attributes_by_id["health-insights-navigation"]
-    assert "hidden" in parser.attributes_by_id["health-insights-workspace"]
-    assert parser.attributes_by_id["health-findings-count"]["aria-hidden"] == "true"
+    assert "hidden" in parser.attributes_by_id["health-functions-panel"]
+    assert parser.attributes_by_id["health-attention-count"]["aria-hidden"] == "true"
     assert parser.attributes_by_id["health-roster-count"]["aria-hidden"] == "true"
     assert "health-insights-heading-row" not in html
     assert "health-insights-heading-row" not in css
@@ -618,19 +605,16 @@ def test_health_contextual_control_and_result_hosts_are_separate() -> None:
     parser.feed(_read_text(HTML))
     for element, parent in (
         ("health-functions-panel", "panel-functions"),
-        ("health-assessment-history", "health-functions-assessment"),
-        ("health-insights-filters", "health-functions-findings"),
-        ("health-comparison-controls", "health-functions-comparison"),
-        ("health-roster-search", "health-functions-roster"),
+        ("health-functions-night", "health-functions-controls"),
+        ("health-functions-roster", "health-functions-controls"),
         ("health-functions-dataset-dock", "health-functions-controls"),
         ("health-insights-subview-select", "health-insights-results-header"),
     ):
         assert parser.parent_by_id[element] == parent
         assert not parser.inside_health_insights_workspace_by_id[element]
-    for element in ("health-insights-evidence", "health-finding-table", "health-roster", "health-comparison"):
+    for element in ("health-attention", "health-changes", "health-roster"):
         assert parser.inside_health_insights_workspace_by_id[element]
-    assert parser.attributes_by_id["health-insights-subview-select"]["aria-label"] == "Health insights area"
-    assert 'Export assessment JSON' in _read_text(HTML)
+    assert parser.attributes_by_id["health-insights-subview-select"]["aria-label"] == "Health area"
 
 def test_insights_drawer_is_context_scoped_and_transient() -> None:
     css = _read_text(CSS)
@@ -697,17 +681,6 @@ def test_topology_controls_use_container_layout_and_native_legend_disclosure() -
     assert '#btn-physics[aria-pressed="true"] {' in css
     assert "min-height: 400px;" in css
     assert "min-height: 240px;" in css
-
-
-def test_health_assessment_picker_fits_contents_with_mobile_width_cap() -> None:
-    css = _read_text(CSS)
-    picker = re.search(r"\.health-assessment-chooser-body select \{([^}]+)\}", css)
-    assert picker is not None
-    for declaration in (
-        "justify-self: start;", "width: auto;", "max-width: 100%;",
-        "min-width: 0;", "min-height: 44px;",
-    ):
-        assert declaration in picker.group(1)
 
 
 def test_workspace_switch_registry_owns_all_six_views() -> None:
@@ -1269,12 +1242,9 @@ def test_details_collapse_targets_explicit_details_owner_and_notifies_renderer()
     controller_source = utils_text[controller_start:controller_end]
 
     assert 'host?.classList.toggle("details-panel-collapsed"' in controller_source
-    assert 'host?.querySelector("#device-details")' in controller_source
-    assert 'host?.querySelector("#health-finding-details")' in controller_source
     assert "onVisibilityChanged?.(isCollapsed);" in controller_source
     assert 'toggleButton.textContent = isCollapsed ? "◀" : "▶";' in controller_source
     assert "setCollapsed," in controller_source
-    assert "setMode," in controller_source
 
 
 def test_device_details_heading_close_uses_shared_cleanup_and_restores_focus() -> None:
@@ -1299,7 +1269,7 @@ def test_device_details_heading_close_uses_shared_cleanup_and_restores_focus() -
     assert "closeDeviceDetailsPanel({ restoreFocus: true })" in ui_text
     assert "btn-device-details-close" not in _read_text(HTML)
     assert "btn-device-details-close" not in ui_text
-    assert 'id="btn-back-to-health-finding"' in _read_text(HTML)
+    assert 'id="btn-back-to-health-item"' in _read_text(HTML)
     close_action_start = ui_text.index("function closeDeviceDetailsPanel")
     close_action_end = ui_text.index("\n}\n", close_action_start)
     close_action_source = ui_text[close_action_start:close_action_end]
@@ -1324,29 +1294,6 @@ def test_insights_activation_collapses_context_details_panel() -> None:
     assert "contextDetailsController.setCollapsed(true);" in insights_source
     assert "renderNetworkInsights();" in insights_source
     assert "contextDetailsController = initContextDetailsPanel({" in ui_text
-
-
-def test_dataset_health_refresh_preserves_context_details_visibility() -> None:
-    ui_text = _read_text(UI_JS)
-    dataset_reset_start = ui_text.index("function resetHealthInsightsForDatasetChange()")
-    network_reset_start = ui_text.index("function resetHealthInsightsForNetworkChange()")
-    refresh_start = ui_text.index("async function refreshHealthAssessment(")
-    dataset_change_source = ui_text[dataset_reset_start:network_reset_start]
-    network_change_source = ui_text[network_reset_start:refresh_start]
-    refresh_source = ui_text[refresh_start:ui_text.index("\nfunction ", refresh_start)]
-
-    assert 'setContextDetailsMode("device");' in dataset_change_source
-    assert "contextDetailsController.setCollapsed" not in dataset_change_source
-    assert "contextDetailsController.setCollapsed(true);" in network_change_source
-    assert "if (datasetChanged) resetHealthInsightsForDatasetChange();" in refresh_source
-    assessment_read = refresh_source.index("const assessment = await fetchHealthAssessment(")
-    version_guard = refresh_source.index(
-        "if (!isCurrent()) return;",
-        assessment_read,
-    )
-    assert assessment_read < version_guard < refresh_source.index(
-        "if (networkChanged) resetHealthInsightsForNetworkChange();",
-    )
 
 
 def test_vis_navigation_rules_are_not_nested_under_unused_heading() -> None:

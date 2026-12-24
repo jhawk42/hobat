@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("archived_health_catalog")
 
 import td_cli
 import td_system_backups
@@ -40,7 +39,7 @@ from test_td_health_sqlite import _result
 def _data_dir(tmp_path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    SQLiteHealthStore(data_dir / HOBAT_DATABASE_FILENAME).save_processing_result(*_result())
+    SQLiteHealthStore(data_dir / HOBAT_DATABASE_FILENAME).save_check(*_result())
     (data_dir / "snapshot.json").write_text('{"value": 1}\n', encoding="utf-8")
     (data_dir / "config").mkdir()
     (data_dir / "config" / "policy.json").write_text("{}\n", encoding="utf-8")

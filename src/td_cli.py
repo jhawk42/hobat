@@ -412,39 +412,21 @@ def _add_process_commands(subparsers: argparse._SubParsersAction) -> None:
     )
     health = subparsers.add_parser(
         "health",
-        help="Thread network health commands",
+        help="Show network health, or run a health command",
     )
+    td_health_cli.add_result_options(health)
     health_commands = health.add_subparsers(dest="health_command", required=False)
     health_commands.add_parser(
-        "process-dataset",
-        help="Assess approved cached Thread datasets",
-        add_help=False,
+        "process", help="Store one health check from cached files", add_help=False,
     )
     health_commands.add_parser(
         "roster", help="List, sync, or change the roster of expected devices", add_help=False,
     )
-    health_commands.add_parser("compare", help="Compare stored health assessments", add_help=False)
     health_commands.add_parser(
-        "prepare-history", help="Prepare bounded cache-only health history", add_help=False,
+        "migrate", help="Check or apply health database upgrades", add_help=False,
     )
     health_commands.add_parser(
-        "migrate-history",
-        help="Replay retained health history under the current evaluator contract",
-        add_help=False,
-    )
-    health_commands.add_parser(
-        "purge",
-        help="Delete old health records and associated comparisons",
-        add_help=False,
-    )
-    health_commands.add_parser("purge-all", help="Delete all health records", add_help=False)
-    health_commands.add_parser(
-        "purge-by-device", help="Delete one device's health records", add_help=False
-    )
-    health_commands.add_parser(
-        "purge-retired-results",
-        help="Delete only the seven retired datasets' health findings and comparisons",
-        add_help=False,
+        "purge", help="Delete old checks, one device, or everything", add_help=False,
     )
 
 
@@ -676,7 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
         usage: td_cli process-eve [-h] ...
 
     health
-        usage: td_cli health [-h] {process-dataset,roster,purge,purge-all,purge-by-device,purge-retired-results} ...
+        usage: td_cli health [-h] [--changes] [--night YYYY-MM-DD] [--network NETWORK_ID] [--json]
+                             {process,roster,migrate,purge} ...
 
     system
         usage: td_cli system [-h] backups {create,restore} ...
@@ -1175,13 +1158,18 @@ def _dispatch_process_eve(
 def _dispatch_health(
     args: argparse.Namespace, extra_args: list[str], parser: argparse.ArgumentParser
 ) -> int:
-    if args.health_command is None:
-        _print_child_subparser_help(parser, "health")
-        return 0
+    del parser
+    forwarded = [flag for flag, chosen in (
+        ("--changes", args.changes), ("--json", args.result_json),
+    ) if chosen]
+    if args.night is not None:
+        forwarded += ["--night", args.night]
+    if args.result_network is not None:
+        forwarded += ["--network", args.result_network]
+    if args.health_command is not None:
+        forwarded.append(args.health_command)
     return _normalize_module_rc(
-        td_health_cli.main(
-            _forward_with_datadir(args, [args.health_command] + extra_args)
-        ),
+        td_health_cli.main(_forward_with_datadir(args, forwarded + extra_args)),
         "td_health_cli.main",
     )
 
@@ -1461,7 +1449,8 @@ def _run_command(
         and args.ha_matter_command == "device"
         and args.ha_matter_device_command == "ping"
     ) or (
-        args.command in {"health", "system", "unify-dataset", "source-probe"} and "--json" in extras
+        args.command in {"health", "system", "unify-dataset", "source-probe"}
+        and ("--json" in extras or getattr(args, "result_json", False))
     ) or (
         args.command == "system"
         and args.system_command == "device"

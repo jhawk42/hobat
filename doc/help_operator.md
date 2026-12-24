@@ -20,102 +20,45 @@ response-body logs. It does not change stdout, snapshots, or non-REST logs.
 On the webserver it is forwarded only to REST data jobs. Use this opt-in only
 with controlled process-log access and retention.
 
-The device summary's **Health:** control opens Network Insights. Its adjacent
-health status control optionally colors topology node borders from the current
-assessment; coloring is off by default, is not persisted, and resets when the
-active dataset changes.
+The status bar shows the network health rating and its age on every view, whatever
+dataset is loaded. In Topology, **Health** colors the listed devices; in Table, it
+adds health columns.
 
 Table View sorting is available from keyboard-operable column buttons. Values
 sort by their underlying type, empty/unknown values stay last in either
 direction, and selecting a device from its identity cell opens the same details
 as selecting its row. Sorting keeps the selected device.
 
-Network Insights opens on **Findings** and offers three peer tabs:
-**Findings**, **Comparison**, and **Device Roster**. Each tab keeps its filters,
-selection, disclosures, pagination, and table position while switching tabs or
-using **Show in table** and **Return**. The assessment summary is labeled
-**Selected assessment**; it describes the pinned Findings/Roster assessment,
-not an arbitrary comparison pair or necessarily its After endpoint. Its
-observation time uses the comparison tab's UTC date-time format and includes
-the elapsed age of the observation.
+**Insights** answers whether the network is OK. It has three tabs:
 
-In Findings, **REST diagnostic coverage** expands the recovered child/router
-counts, field availability, failed-pass reasons, and any qualified Multi-source
-child-table provenance. These are coverage details, not findings. An absent
-field can be not provided, unavailable, or not requested; not requested is not
-evidence of unsupported firmware. Older assessments without this coverage keep
-their existing display.
+- **Attention** shows the rating, why, and the devices to look at. Items marked
+  **New** were not there the night before. Weak links are listed for information.
+- **Changes** shows what changed since the night before.
+- **Devices** lists the device roster. Search, sort and filter it by presence or
+  roster designation, or open a device to see its stored facts.
 
-The Insights heading, selected-assessment summary, and tabs share a compact
-sticky header. The Findings badge counts currently matching filtered groups;
-the Device Roster badge counts currently matching filtered devices. These are
-not population totals: zero is shown explicitly, while an unavailable roster
-count stays blank. Comparison has no tab badge; its result count stays in that
-panel.
+**Night** opens an earlier check for all three tabs. **Process** stores a new
+check from the cached files without collecting anything. Choose a device to see
+its health in the details panel, and **Back to list** to return. **Show in
+topology** selects an item's devices, and **Return to Insights** restores your
+earlier view and filters.
 
-Findings can be ordered by priority or a visible table field. **Reset Findings**
-resets only its filters, order, and selection; Comparison and Device Roster
-remain unchanged.
+**Devices** opens on devices seen in the selected check. Its other columns are the
+last-known facts and can be older than the check; the details panel shows how
+fresh each one is. Missing values display as **Absent**. **Reset filters** clears
+only the search, filters, sorting and selection.
 
-**Device Roster** shows a searchable, sortable, paginated inventory for the
-selected stored assessment. Presence defaults to **Observed** and describes
-that assessment, not network health; the separate roster designation reflects
-the current operator-managed state. Missing and Offline come from stored
-assessment findings, not device age. Selecting a device opens its stored facts
-in the details panel. On desktop the roster includes stored address and inventory
-facts alongside the existing columns, with sortable headings. On mobile the
-table stays compact with Device and Presence; select a device to inspect all
-facts and their freshness/conflict metadata in the details panel. Table values
-are network-scoped last-known facts and do not necessarily describe the pinned
-assessment or certify freshness; use Data quality and device details for
-evidence quality. Missing values display as **Absent**.
-The Device column and state context lead the horizontally scrollable table;
-the identity column remains visible while moving across wider facts. Rows Per
-Page offers 25, 50, and 100, defaulting to 100. All column headings remain visible
-above scrolling rows, including the frozen Device column.
-**Reset Roster** resets only its search, filters, sort, page, and selection;
-Findings and Comparison remain unchanged.
+From a device's stored details, confirmed actions can add it to the roster, mark
+it intentionally offline, clear that, retire it, or return it to Expected. An
+action changes only what you expect of the device: it collects nothing and
+changes no snapshot or label. The same changes are available through the
+[health CLI](help_td_cli.md#health).
 
-From Findings or Device Roster, confirmed per-device actions can enroll an
-observed untracked device, mark an expected device intentionally offline, clear
-that designation, retire a tracked device, or unretire a retired device. These
-actions update the expected roster and reassess retained evidence; they do not
-collect data, change snapshots, or rewrite historical assessments. Enrollment
-does not update the static label map. The same lifecycle changes are available
-through the health CLI; see [Thread Network Health](thread_network_health.md)
-for transitions, idempotence, audit, retention, and API details.
+At 720px and below, the Insights controls open in a drawer behind **Filters** or
+the menu button. Close it with its close button, Escape, or a tap outside.
 
-The **Comparison** tab offers **1D**, **3D**, and **1W** as the primary choices;
-each resolves its baseline against the latest retained **After** assessment.
-The default is 1D. **Custom** reveals independent Before/After selectors for
-any retained assessment pair and is collapsed until opened. Selecting a preset
-after a historical Custom choice returns to the latest After. The 1M control is
-not shown; its server candidate resolution and automatic 30-day persistence
-remain unchanged. Partial assessments remain manually selectable; partial
-assessments or gaps longer than seven days may result in Unknown.
-
-The comparison summary shows the selected UTC endpoints and actual elapsed
-time; **Details** expands comparison metadata. **Reset comparison** restores
-the default 1D/latest-After intent, **Changed** result, **All scopes**, first
-pages, and collapsed Custom/Details without changing Findings or Device Roster.
-**All scopes** and **Result**
-(default **Changed**) filter the entire comparison before paging. The table
-reports the visible row range and matching-row count separately from the
-unfiltered total. Subject search matches current device names and canonical
-IDs across the full result, including relationship endpoints; current names
-remain annotations, not historical evidence. The Order control supports
-Subject, Evidence, and effective Result. First, Previous, direct page
-selection, Next, and Last controls share a Rows Per Page selector offering
-25, 50, and 100, defaulting to 100. The table scrolls independently.
-Comparison is available only when the server exposes comparison reads; unavailable
-history, insufficient retained history, empty filter results, and failed reads
-are reported separately. Processing stores adjacent and complete-only interval
-pairs in `hobat_v1.db`; reads can also derive an unstored pair without writing.
-Comparison requires the same evaluator version and compatible sample contracts:
-retained v14/v14 and v16/v16 pairs remain usable, while v14/v17 and v16/v17
-pairs are not comparable.
-See [Thread Network Health](thread_network_health.md) for API, retention,
-and comparison details.
+See [Thread Network Health](thread_network_health.md#is-my-network-ok) for the
+rules and limits behind each item.
 
 The **Logs** workspace contains local **Logs** and **Jobs** tabs. Logs retains
 the newest 200 sanitized browser activity entries in memory only. Jobs lists

@@ -10,8 +10,9 @@ import td_cli
 import td_health_roster_mutation as mutation
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME
 from td_health_observation_store import HOBAT_DATABASE_FILENAME
-from td_health_sqlite import ReassessmentBaselineUnavailable, SQLiteHealthStore
-from test_td_health_unified import MISSING, NETWORK, collection, process, roster_history_seed
+from td_health_read import TDHealthReadService
+from td_health_sqlite import SQLiteHealthStore
+from test_td_health_unified import MISSING, NETWORK, expect_device, night
 
 ROUTER = "extaddr:0011223344556677"
 OLD, OLDER, NEW, OTHER = (f"extaddr:{digit * 16}" for digit in "1234")
@@ -57,17 +58,12 @@ def dump(store):
         return tuple(connection.iterdump())
 
 
-def night(directory, store, day, *, positive=False):
-    collection(directory, "otbr_cli_unified", day, positive=positive)
-    return process(directory, "otbr_cli_unified", store)
-
-
 @pytest.mark.parametrize("state", ["expected", "intentionally-offline", "intermittent"])
 def test_move_carries_state_and_reason_and_a_second_sync_writes_nothing(tmp_path, store, capsys, state):
     night(tmp_path, store, 1)
     set_state(tmp_path, capsys, OLD, state, "--reason", "Seasonal")
     other_network = "extpan:1111111111111111"
-    store.upsert_expected_device(other_network, OLD, "Elsewhere", "expected")
+    expect_device(store, other_network, OLD, "Elsewhere", "expected")
     elsewhere = store.expected_device_records(other_network)
     write_map(tmp_path, (NEW, "Kitchen", OLD), (ROUTER, "Router"))
 
@@ -78,7 +74,6 @@ def test_move_carries_state_and_reason_and_a_second_sync_writes_nothing(tmp_path
 
     applied = sync(tmp_path, capsys, "--apply")
     assert applied["actions"] == preview["actions"]
-    assert [item["datasetId"] for item in applied["reassessment"]] == ["otbr_cli_unified"]
     rows = roster(store)
     assert (rows[NEW]["roster_state"], rows[NEW]["reason"], rows[NEW]["change_source"]) == (
         state, "Seasonal", "sync")
@@ -177,32 +172,31 @@ def test_device_is_enrolled_on_its_second_night_then_missing_then_offline(
             return cls.current
 
     monkeypatch.setattr(mutation, "datetime", Clock)
-    findings = []
+    states = []
     for day in (1, 2, 3, 4):
-        result = night(tmp_path, store, day, positive=day <= 2)
-        findings.append({finding.rule_id for finding in result.assessment.findings
-                         if MISSING in finding.device_ids
-                         and finding.rule_id in ("device.missing", "device.offline")})
+        check = night(tmp_path, store, day, positive=day <= 2).observation.observation_id
+        listed = TDHealthReadService(tmp_path).roster(
+            network_id=NETWORK, check_id=check, presence="all")["devices"]
+        states.append({row["deviceId"]: row["presenceState"] for row in listed}.get(MISSING))
         Clock.current = Clock(2026, 1, day, 6, tzinfo=timezone.utc)
         document = sync(tmp_path, capsys, "--apply")
         assert document["counts"]["enrolled"] == (2 if day == 2 else 0)
         assert (MISSING in roster(store)) == (day >= 2)
-    assert findings == [set(), set(), {"device.missing"}, {"device.offline"}]
+    assert states == ["observed", "observed", "missing", "offline"]
 
 
 def test_only_complete_otbr_collections_enroll(tmp_path, capsys):
-    """Multi-source rows share OTBR evidence but also hold devices OTBR did not see."""
-    store, _ = roster_history_seed(
-        tmp_path, days=2, datasets=("otbr_cli_unified", "ha_matter_ws_unified", "multi_source_unified"),
-    )
+    """The combined dataset also holds devices that OTBR did not see."""
+    store = SQLiteHealthStore(tmp_path / HOBAT_DATABASE_FILENAME)
+    for day in (1, 2):
+        night(tmp_path, store, day)
     with closing(store._connect()) as connection, connection:
         connection.execute("INSERT INTO devices VALUES (?, ?)", (NEW, NEW[8:]))
-        columns = [row["name"] for row in connection.execute("PRAGMA table_info(device_samples)")]
-        values = ", ".join("?" if name == "device_id" else name for name in columns)
         connection.execute(
-            f"""INSERT INTO device_samples({', '.join(columns)}) SELECT {values} FROM device_samples
-                WHERE observation_id IN (SELECT observation_id FROM observations
-                                         WHERE datasource_id IN ('multi-source', 'ha-matter-ws'))""",
+            """INSERT INTO device_samples(observation_id, device_id, role, state, is_border_router,
+                                          source_files_json)
+               SELECT observation_id, ?, 'child', NULL, 0, '["td-ha-matter-ws-devices-fetch-all.json"]'
+               FROM observations""",
             (NEW,))
     write_map(tmp_path, (NEW, "HA only"), (OLD, "Never seen"))
     assert [item["deviceId"] for item in sync(tmp_path, capsys)["actions"]] == [ROUTER]
@@ -213,9 +207,39 @@ def test_only_complete_otbr_collections_enroll(tmp_path, capsys):
     write_map(tmp_path)
     with closing(store._connect()) as connection, connection:
         connection.execute(
-            """UPDATE observations SET completeness='degraded' WHERE observation_id=(
-                 SELECT observation_id FROM observations WHERE datasource_id='otbr-cli' LIMIT 1)""")
+            """UPDATE check_sources SET state='degraded' WHERE source LIKE 'otbr-%' AND observation_id=(
+                 SELECT observation_id FROM observations LIMIT 1)""")
     assert sync(tmp_path, capsys)["actions"] == []
+
+
+def test_enrollment_needs_the_same_source_complete_in_both_checks(tmp_path, store, capsys):
+    from test_td_health_result import CLI, REST, ROUTERS, Network, device
+    from test_td_health_result import NETWORK as network_id
+
+    checks = Network(store.path)
+
+    def enrolled():
+        result = mutation.sync_roster(store, network_id=network_id, previous_addresses={},
+                                      labels={}, apply=False)
+        return {item["deviceId"] for item in result["actions"]}
+
+    checks.night(0, (*ROUTERS, 4))
+    checks.night(1, (*ROUTERS, 4), cli="degraded", rest="complete", reported_by=REST)
+    assert enrolled() == set()
+    # Another file around the same OTBR CLI collection is not a second look.
+    checks.night(1.01, (*ROUTERS, 4), digests={"cli": "cli-0", "ha": "newer"})
+    assert enrolled() == set()
+    checks.night(2, (0, 4), reported_by=CLI)
+    assert enrolled() == {device(0), device(4)}
+
+
+def test_sync_asks_for_the_upgrade_of_an_older_database(tmp_path, capsys):
+    from test_td_health_migrations import _create_schema_fixture
+
+    _create_schema_fixture(tmp_path / HOBAT_DATABASE_FILENAME, 11)
+    write_map(tmp_path)
+    code, message = run(tmp_path, capsys, "--sync")
+    assert code == 1 and "health migrate --apply" in message
 
 
 def test_operator_retired_device_and_long_unseen_device_only_get_hints(tmp_path, store, capsys):
@@ -247,24 +271,22 @@ def test_last_seen_ignores_facts_frozen_under_another_roster_policy(tmp_path, st
     assert sync(tmp_path, capsys)["hints"] == []
 
 
-@pytest.mark.parametrize("error", [
-    RuntimeError("injected"), ReassessmentBaselineUnavailable("baseline"),
-])
-def test_failed_reassessment_rolls_back_every_change(tmp_path, store, capsys, monkeypatch, error):
+def test_failed_sync_rolls_back_every_change(tmp_path, store, capsys, monkeypatch):
     for day in (1, 2):
         night(tmp_path, store, day, positive=True)
     set_state(tmp_path, capsys, OLD, "expected")
     write_map(tmp_path, (NEW, "Kitchen", OLD))
-    before = dump(store)
+    before, write, calls = dump(store), mutation._write_change, []
 
-    def fail(*args, **kwargs):
-        raise error
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("injected")
+        return write(*args, **kwargs)
 
-    monkeypatch.setattr(SQLiteHealthStore, "_reassess_network", fail)
-    code, message = run(tmp_path, capsys, "--sync", "--apply")
-    assert code == 1
-    assert isinstance(error, RuntimeError) or "process-dataset --dataset all" in message
-    assert dump(store) == before
+    monkeypatch.setattr(mutation, "_write_change", fail_second)
+    assert run(tmp_path, capsys, "--sync", "--apply")[0] == 1
+    assert len(calls) == 2 and dump(store) == before
 
 
 @pytest.mark.parametrize("content", ["{", "{}", json.dumps([
@@ -302,7 +324,7 @@ def test_roster_command_rejects_incomplete_options(tmp_path, args):
 
 
 def test_roster_list_uses_label_map_names_and_survives_malformed_ones(tmp_path, store, capsys):
-    store.upsert_expected_device(NETWORK, OLD, "Stored name", "expected")
+    expect_device(store, NETWORK, OLD, "Stored name", "expected")
     write_map(tmp_path, (NEW, "Kitchen", OLD))
     document = run(tmp_path, capsys)[1]
     assert [(row["label"], row["display_label"]) for row in document["devices"]] == [("Stored name", "Kitchen")]
@@ -312,53 +334,35 @@ def test_roster_list_uses_label_map_names_and_survives_malformed_ones(tmp_path, 
 
 
 def test_sync_table_shows_both_addresses(tmp_path, store, capsys):
-    store.upsert_expected_device(NETWORK, OLD, "Stored name", "expected")
+    expect_device(store, NETWORK, OLD, "Stored name", "expected")
     write_map(tmp_path, (NEW, "Kitchen", OLD))
     assert td_cli.main(["--datadir", str(tmp_path), "health", "roster", "--sync", "--network", NETWORK]) == 0
     output = capsys.readouterr().out
     assert f"{OLD[8:]} → {NEW[8:]}" in output and "Preview only" in output
 
 
-def test_moved_device_has_one_name_and_identity_in_roster_findings_and_comparisons(tmp_path, capsys):
-    from td_health_read import TDHealthReadService
-
-    store, results = roster_history_seed(tmp_path, days=1, datasets=(
-        "otbr_cli_unified", "otbr_restapi_unified", "ha_matter_ws_unified", "multi_source_unified",
-    ))
+def test_moved_device_has_one_name_and_identity(tmp_path, store, capsys):
+    check = night(tmp_path, store, 1).observation.observation_id
     set_state(tmp_path, capsys, MISSING, "expected")
-    store.upsert_expected_device(NETWORK, ROUTER, "Stored name")
+    expect_device(store, NETWORK, ROUTER, "Stored name")
     write_map(tmp_path, (ROUTER, "Hallway", MISSING), (OTHER, "Attic"))
     service = TDHealthReadService(tmp_path)
 
     def listed(presence="all"):
-        page = service.roster(network_id=NETWORK, presence=presence,
-                              assessment_id=results["otbr_cli_unified"].assessment.assessment_id)
+        page = service.roster(network_id=NETWORK, presence=presence, check_id=check)
         assert page["total"] == len(page["devices"])
         return {device["deviceId"]: device["displayLabel"] for device in page["devices"]}
 
     assert MISSING not in listed() and listed()[ROUTER] == "Hallway"
     # A hidden address still counts as its device when another device shares the name.
-    store.upsert_expected_device(NETWORK, OTHER, None)
-    store.upsert_expected_device(NETWORK, OLD, None)
+    expect_device(store, NETWORK, OTHER)
+    expect_device(store, NETWORK, OLD)
     write_map(tmp_path, (ROUTER, "Hallway", MISSING), (NEW, "Attic", OLD), (OTHER, "Attic"))
     assert OLD not in listed()
-    assert listed()[OTHER] == service._resolve_comparison_device_labels(
-        network_id=NETWORK, device_ids=[OTHER])[OTHER] == "Attic · 44444444 (duplicate label)"
+    assert listed()[OTHER] == "Attic · 44444444 (duplicate label)"
     detail = service.roster_device(network_id=NETWORK, device_id=ROUTER)
     assert detail["previousDeviceIds"] == [MISSING] and detail["proposedEnrollmentLabel"] == "Hallway"
     assert service.roster_device(network_id=NETWORK, device_id=MISSING)["currentDeviceId"] == ROUTER
-    assert service._resolve_comparison_device_labels(
-        network_id=NETWORK, device_ids=[ROUTER, MISSING]) == {ROUTER: "Hallway", MISSING: "Hallway"}
-    old = results["otbr_cli_unified"].assessment.assessment_id
-    endpoints = [endpoint for finding in service.assessment(assessment_id=old, grouped=False)["findings"]
-                 for endpoint in finding["endpoints"]]
-    assert {"deviceId": MISSING, "displayName": "Hallway"} in endpoints
-
-    sync(tmp_path, capsys, "--apply")
-    for dataset_id in results:
-        current = service.assessment(dataset_id=dataset_id, network_id=NETWORK, grouped=False)
-        assert not any(MISSING in finding["deviceIds"] for finding in current["findings"]
-                       if finding["ruleId"] in ("device.missing", "device.offline"))
 
 
 @pytest.mark.parametrize("same_device", [True, False])
@@ -366,8 +370,6 @@ def test_identity_conflict_is_hidden_only_between_addresses_of_one_device(
     tmp_path, store, same_device,
 ):
     from td_health_manifest import load_health_manifest
-    from td_health_read import TDHealthReadService
-
     night(tmp_path, store, 1)
     now = datetime.now(timezone.utc).isoformat()
     policy = load_health_manifest().roster_policy
@@ -389,8 +391,6 @@ def test_identity_conflict_is_hidden_only_between_addresses_of_one_device(
 
 
 def test_stored_eui_aliases_remain_readable(tmp_path, store):
-    from td_health_read import TDHealthReadService
-
     night(tmp_path, store, 1)
     service = TDHealthReadService(tmp_path)
     with closing(store._connect()) as connection, connection:

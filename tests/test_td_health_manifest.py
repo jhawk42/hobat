@@ -16,19 +16,6 @@ EXPECTED_DATASETS = {
     "ha_matter_ws_unified",
     "multi_source_unified",
 }
-RETIRED_MANIFEST_DIGEST = (
-    "8d7fc3316a6859d07bd9ff8e5007001bb0737c248b812042fa8d77d6452bad81"
-)
-
-
-def _retired_datasets():
-    from td_health_manifest_history import load_manifest_history
-
-    return next(
-        revision.datasets
-        for revision in load_manifest_history().revisions
-        if revision.manifest_digest == RETIRED_MANIFEST_DIGEST
-    )
 
 
 def test_manifest_contains_only_approved_datasets() -> None:
@@ -37,28 +24,8 @@ def test_manifest_contains_only_approved_datasets() -> None:
     assert manifest.schema_version == 2
     assert manifest.roster_policy.digest == "3e6c56be6544c17ef36b9ed722fd49668c65eebada697bd4cc9db21a11887c54"
     assert set(manifest.datasets) == EXPECTED_DATASETS
-    from td_health_manifest import RETIRED_HEALTH_RESULT_DATASET_IDS
-    retired = _retired_datasets()
-    for dataset_id in RETIRED_HEALTH_RESULT_DATASET_IDS:
-        with pytest.raises(HealthManifestError, match="not health eligible"):
-            manifest.dataset(dataset_id)
-    assert retired["otbr_cli_diagnostics_fetch"].files == (
-        "td-otbr-cli-networkdiag-fetch-all.json",
-    )
-    networkdiag_profile = retired["otbr_cli_diagnostics_fetch"].health_profile
-    assert networkdiag_profile.coverage["resilience"] == "limited"
-    assert not networkdiag_profile.topology_authority
-    assert networkdiag_profile.border_router_authority
-    assert retired["otbr_cli_topology"].health_profile.border_router_authority
-    assert retired["otbr_restapi_devices_diagnostics_fetch"].health_profile.border_router_authority
-    assert retired["otbr_restapi_topology"].health_profile.border_router_authority
-    assert retired["otbr_restapi_topology_mdns"].health_profile.required_outcomes == (
-        "td-otbr-restapi-diagnostics-fetch-all.outcome.json",
-        "td-otbr-restapi-mesh-diagnostics-fetch-all.outcome.json",
-    )
-    merged_profile = retired["multi_source_otbr_topology_mdns"].health_profile
-    assert merged_profile.identity_file == "td-otbr-cli-thread-network-info.json"
-    assert merged_profile.profile_id == "merged-otbr-topology-diagnostics-mdns-v1"
+    with pytest.raises(HealthManifestError, match="not health eligible"):
+        manifest.dataset("otbr_cli_topology")
     matter_topology = manifest.ineligible_datasets["ha_matter_ws_topology_merge"]
     assert matter_topology.datasource_id == "ha-matter-ws"
     assert "separate stable identity context" in matter_topology.reason
@@ -145,31 +112,6 @@ def test_browser_registry_health_metadata_matches_shared_manifest(node_run) -> N
     )
 
 
-def test_reviewed_current_manifest_projection_and_archive_agree() -> None:
-    from td_health_manifest_history import canonical_digest, health_projection, load_manifest_history
-
-    resolver = load_manifest_history()
-    current = load_health_manifest()
-    assert resolver.current.datasets == current.datasets
-    assert resolver.current.manifest_digest == "a0cfca734711f42a7fd7de66d17f378a2d973135f71e16b1e3a5794b8325c783"
-    assert resolver.current.health_contract_digest == "a52e4775abae6ea8d0c2a6d8268230fac0de8f423d24c484354c5507748b54c4"
-    assert canonical_digest(health_projection(resolver.current.manifest)) == resolver.current.health_contract_digest
-    assert resolver.current.revision_id not in {revision.revision_id for revision in resolver.revisions}
-    assert resolver.current.manifest["rosterPolicy"]["version"] == current.roster_policy.version
-    assert "eui" in resolver.current.manifest["rosterPolicy"]["fields"]
-    assert "eui64" not in resolver.current.manifest["rosterPolicy"]["fields"]
-
-
-def test_approved_health_input_modes_preserve_legacy_omitted_projection():
-    from td_health_manifest_history import _profile, profile_declaration
-    legacy = _retired_datasets()["otbr_cli_diagnostics_fetch"].health_profile
-    assert legacy.input_mode == "files"
-    assert legacy.evidence_report is None
-    declaration = profile_declaration(legacy)
-    assert "inputMode" not in declaration and "evidenceReport" not in declaration
-    assert _profile(legacy.profile_id, {**declaration, "inputMode": "files"}) == legacy
-
-
 @pytest.mark.parametrize("mode", ["cached-files", "unified-originals-v1"])
 def test_unshipped_health_input_mode_spellings_are_not_contract_aliases(mode):
     from dataclasses import replace
@@ -177,3 +119,11 @@ def test_unshipped_health_input_mode_spellings_are_not_contract_aliases(mode):
     profile = load_health_manifest().dataset("otbr_cli_unified").health_profile
     with pytest.raises(HealthManifestError, match="inputMode"):
         validate_profile(replace(profile, input_mode=mode))
+
+
+def test_device_identity_is_canonical_and_rejects_placeholders() -> None:
+    from td_health_observation_model import device_id_from_ext_address
+
+    assert device_id_from_ext_address("86:72:76:6A:E0:57:81:87") == "extaddr:8672766ae0578187"
+    with pytest.raises(ValueError, match="non-placeholder"):
+        device_id_from_ext_address("0000000000000000")

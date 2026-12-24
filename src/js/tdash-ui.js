@@ -44,9 +44,9 @@ import {
 import {
   renderTableForDataset,
   applyTableFilters,
-  selectTableDeviceById,
   getTableColumnCategories,
-  setTableHealthFindings,
+  findTableRowByDeviceId,
+  setTableHealthItems,
   setTableHealthColumnsEnabled,
   setTableColumnCategory,
   setMoreInfoEnabled,
@@ -84,7 +84,6 @@ import {
   populateDiagnosticFilterBySource,
   populateDiagnosticFilterBySourceWithCapabilities,
   updateFilterOptionVisibility,
-  aggregateNetworkDiagnosticsForRows,
   evaluateDiagnosticsForRecord,
   selectHighestQualifyingDiagnosticEvaluations,
   getRowRoleProjection,
@@ -111,42 +110,30 @@ import {
 } from "./tdash-activity.js";
 import { createTopologyViewModel, resolveTopologyNodeId } from "./tdash-topology-view-model.js";
 import {
-  exportHealthAssessment,
+  activeRosterFilters,
+  buildHealthStatus,
   cancelHealthJob,
-  fetchHealthJob,
-  fetchHealthAssessment,
+  countHealthChanges,
+  createHealthMutationRequestId,
+  fetchHealthCapabilities,
+  fetchHealthChanges,
+  fetchHealthChecks,
   fetchHealthDevice,
+  fetchHealthJob,
   fetchHealthRoster,
   fetchHealthRosterDevice,
-  patchHealthRosterDevice,
-  projectFindingDeviceAvailability,
-  createHealthMutationRequestId,
-  fetchHealthComparisons,
-  fetchHealthComparisonEndpoints,
-  fetchHealthComparisonPair,
-  findHealthComparisonEndpointMetadata,
-  isComparisonPageForAssessment,
-  isHealthComparisonEndpointPageForQuery,
-  isHealthComparisonPairForQuery,
+  fetchNetworkHealth,
+  formatCheckTime,
+  formatHealthInsightsTabAccessibleName,
   isHealthRosterPageForQuery,
-  fetchHealthSupport,
-  projectHealthFindingDetail,
-  projectVisibleHealthFindingGroups,
-  projectHealthSummaryRows,
-  reconcileHealthInsightsSelection,
-  toggleHealthFindingEndpointSelection,
-  createHealthComparisonDetailController,
+  patchHealthRosterDevice,
   renderDeviceHealth,
-  renderHealthFindingDetails,
-  renderHealthInsights,
+  renderHealthAttention,
+  renderHealthChanges,
+  renderHealthNights,
   renderHealthRoster,
   renderHealthRosterDetail,
-  renderHealthComparison,
-  renderHealthAssessmentHistory,
   renderHealthStatus,
-  buildHealthInsightsStatus,
-  formatHealthInsightsTabAccessibleName,
-  healthActiveRestrictions,
   startHealthProcessing,
 } from "./tdash-health.js";
 import {
@@ -286,8 +273,7 @@ configureViewStatusPresenter((status) => {
   document.getElementById("view-status-health-icon").toggleAttribute("hidden", currentView !== "insights");
   if (!enabled) { statusDisclosure.close(); return; }
   const context = [currentView, currentDataset,
-    currentView === "insights" ? healthInsightsState.assessmentRequestVersion : null,
-    currentView === "insights" ? healthInsightsState.assessment?.assessmentId : null];
+    currentView === "insights" ? currentCheckId() : null];
   if (!statusContext || context.some((value, index) => value !== statusContext[index])) statusDisclosure.close();
   statusContext = context;
   const base = status ?? { summary: currentDataset ? "Loading view" : "No dataset loaded", details: [], state: currentDataset ? "loading" : "empty" };
@@ -300,19 +286,18 @@ configureViewStatusPresenter((status) => {
   const statusParts = [base.summary];
   const details = [...base.details];
   let scopeWarning = "";
-  if (currentDataset && (currentView !== "insights" || currentDataset.entry?.healthEligible !== true)) {
+  if (currentDataset && currentView !== "insights") {
     details.unshift({ label: "Source / dataset", value: datasetIdentityLabel(currentDataset) });
     const scope = resolveNetworkInstance(statusFiles, sourceCapabilities);
     details.push({ label: "Network instance", value: networkInstanceStatus(statusFiles, sourceCapabilities) });
     if (scope.status === "mixed") scopeWarning = "Mixed networks";
     else if (scope.status === "unknown") scopeWarning = "Network unknown";
-  } else if (currentView === "insights" && healthInsightsState.assessment
-      && !healthInsightsState.assessment.networkId) scopeWarning = "Network unknown";
-  if (currentDataset?.isPartial) {
+  }
+  if (currentView !== "insights" && currentDataset?.isPartial) {
     statusParts.push("Incomplete preview");
     details.push({ label: "Preview", value: `Incomplete preview: ${datasetIdentityLabel(currentDataset)}` });
   }
-  if (fetchFailureState) {
+  if (currentView !== "insights" && fetchFailureState) {
     if (currentDataset) statusParts.push("Sync failed; retained data");
     else if (!base.summary.includes("Sync failed")) statusParts.push("Sync failed");
     details.push({ label: "Sync failure", value: fetchFailureState });
@@ -464,145 +449,33 @@ const healthPurgeState = {
 };
 const HEALTH_PURGE_PENDING_KEY = "tdash.healthPurgePending";
 const healthInsightsState = {
-  assessment: null,
-  datasetId: null,
+  networkId: null,
+  result: null,
+  changes: null,
+  changesError: "",
+  checks: [],
+  pinnedCheckId: null,
+  capabilities: null,
   error: "",
   loading: false,
-  assessmentRequestVersion: 0,
+  requestVersion: 0,
   device: null,
   deviceError: "",
   deviceLoading: false,
   deviceRequestVersion: 0,
-  capabilities: null,
-  supportError: "",
-  observations: null,
   roster: null,
   rosterDetail: null,
+  rosterDetailPresence: null,
   rosterError: "",
   rosterLoading: false,
-  comparisonPage: null,
-  comparison: null,
-  comparisonListLoading: false,
-  comparisonListError: "",
-  comparisonListRequestVersion: 0,
-  comparisonDetailLoading: false,
-  comparisonDetailError: "",
-  comparisonDetailRequestVersion: 0,
-  comparisonQueryIdentity: null,
-  comparisonDetailRequestIdentity: null,
-  comparisonDetailRequestHeader: null,
-  comparisonEndpointPages: { before: null, after: null },
-  comparisonLatestPresetPage: null,
-  comparisonPinnedBefore: null,
-  comparisonEndpointLoading: { before: false, after: false },
-  comparisonEndpointErrors: { before: "", after: "" },
-  comparisonEndpointRequestVersions: { before: 0, after: 0 },
-  comparisonEndpointRevision: 0,
-  comparisonEndpointDefaultsPending: true,
-  comparisonEndpointPairLoading: false,
-  comparisonEndpointPairError: "",
-  comparisonEndpointPairRequestVersion: 0,
-  comparisonEndpointPairRequestIdentity: null,
-  comparisonEndpointUnavailable: false,
-  comparisonPresetLoading: false,
-  comparisonPresetError: "",
-  comparisonPresetRequestVersion: 0,
-  comparisonResetPendingRefresh: false,
   refreshJobId: null,
   refreshVersion: 0,
   refreshStatus: "",
   refreshDetail: "",
-  refreshOutcome: null,
-  refreshedAt: null,
 };
-const healthAssessmentHistoryState = {
-  mode: "latest",
-  pinnedAssessmentId: null,
-  networkId: null,
-  page: null,
-  navigation: null,
-  offset: 0,
-  loading: false,
-  pageLoading: false,
-  error: "",
-  targetError: "",
-  unsupported: false,
-  chooserOpen: false,
-  requestVersion: 0,
-  announceSelection: false,
-};
-const healthInsightsViewState = {
-  assessmentId: null,
-  view: "all",
-  filters: { status: "all", scope: "all", evidenceKind: "all" },
-  sort: { column: "priority", direction: "ascending" },
-  selectedGroupId: null,
-  selectedFindingId: null,
-  selectedEndpointId: null,
-  tableScrollTop: 0,
-  tableScrollLeft: 0,
-  detailsOpen: false,
-  restCoverageOpen: false,
-  sortWasChanged: false,
-  comparisonId: null,
-  comparisonScope: "all",
-  comparisonResult: "changed",
-  comparisonSearch: "",
-  comparisonSort: "subject",
-  comparisonDirection: "ascending",
-  comparisonLimit: 100,
-  comparisonControlFocusTarget: null,
-  comparisonOffset: 0,
-  comparisonItemOffset: 0,
-  comparisonIntent: "1d",
-  comparisonCustomOpen: false,
-  comparisonDetailsOpen: false,
-  comparisonFocusTarget: null,
-  comparisonTableScrollTop: 0,
-  comparisonTableScrollLeft: 0,
-  beforeAssessmentId: null,
-  afterAssessmentId: null,
-  beforeHistoryOffset: 0,
-  afterHistoryOffset: 0,
-};
-const healthComparisonDetailController = createHealthComparisonDetailController({
-  state: healthInsightsState,
-  getAssessment: () => healthInsightsState.assessment,
-  getSelection: () => ({
-    comparisonId: healthInsightsViewState.comparisonId,
-    scope: healthInsightsViewState.comparisonScope,
-    result: healthInsightsViewState.comparisonResult,
-    q: healthInsightsViewState.comparisonSearch,
-    sort: healthInsightsViewState.comparisonSort,
-    direction: healthInsightsViewState.comparisonDirection,
-    limit: healthInsightsViewState.comparisonLimit,
-  }),
-  getSummary: (comparisonId) => healthInsightsState.comparisonPage?.items.find(
-    (item) => item.comparisonId === comparisonId,
-  ) ?? null,
-  getOffset: () => healthInsightsViewState.comparisonItemOffset,
-  setOffset: (offset) => { healthInsightsViewState.comparisonItemOffset = offset; },
-  updateSelection: (filter, value) => {
-    const key = {
-      scope: "comparisonScope",
-      result: "comparisonResult",
-      q: "comparisonSearch",
-      sort: "comparisonSort",
-      direction: "comparisonDirection",
-      limit: "comparisonLimit",
-    }[filter];
-    if (key) healthInsightsViewState[key] = value;
-  },
-  onChange: () => renderNetworkInsights(),
-});
-const HEALTH_INSIGHTS_TABS = [
-  { id: "findings", buttonId: "health-tab-findings", panelId: "health-panel-findings" },
-  { id: "comparison", buttonId: "health-tab-comparison", panelId: "health-panel-comparison" },
-  { id: "roster", buttonId: "health-tab-roster", panelId: "health-panel-roster" },
-];
+const HEALTH_INSIGHTS_TABS = [{ id: "attention" }, { id: "changes" }, { id: "roster" }];
 let healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;
 const healthRosterViewState = {
-  assessmentId: null,
   search: "",
   presence: "observed",
   rosterState: "all",
@@ -620,15 +493,8 @@ const healthRosterViewState = {
 let rosterMutationPendingDeviceId = null;
 let activeRosterAction = null;
 let activeRosterRequest = null;
-const findingRosterActionEligibility = new Map();
-const findingRosterActionPending = new Set();
 let rosterNavigationGeneration = 0;
-const contextDetailsState = {
-  mode: "device",
-  device: { record: null, activePanelId: "device-properties-panel" },
-  finding: { assessmentId: null, groupId: null, findingId: null },
-};
-let findingDeviceReturnContext = null;
+let healthItemReturnContext = null;
 let healthNavigationContext = null;
 
 function clearSelectedDeviceDetails() {
@@ -658,7 +524,6 @@ document.addEventListener(DEVICE_SELECTION_EVENT, (event) => {
   document.getElementById("device-details")?.classList.remove("roster-selected");
   if (!record) clearSelectedDeviceDetails();
   if (record && selection.direct) {
-    setContextDetailsMode("device");
     contextDetailsController.setCollapsed(false);
     const details = sortDetailsWithPriority(
       flattenObjectEntries(record).filter(
@@ -1677,7 +1542,7 @@ let healthTopologyViewModelCache = null;
 function renderCurrentView({ force = false } = {}) {
   activateViewStatus(currentView, currentDataset);
   if (!currentDataset) {
-    if (currentView === "insights") publishHealthInsightsStatus();
+    if (currentView === "insights") renderNetworkInsights();
     if (currentView === "thread-network-summary") renderThreadNetworkPanel();
     return;
   }
@@ -1873,23 +1738,13 @@ function handleDetailsPanelVisibilityChanged(isCollapsed) {
     "details-panel-collapsed",
     isCollapsed,
   );
-  if (contextDetailsState.mode === "finding") {
-    healthInsightsViewState.detailsOpen = !isCollapsed;
-  }
   resizeAndFitTopology();
 }
 
 let contextDetailsController = {
-  getMode: () => "device",
   isCollapsed: () => false,
   setCollapsed: () => {},
-  setMode: () => {},
 };
-
-function setContextDetailsMode(mode) {
-  contextDetailsState.mode = mode;
-  contextDetailsController.setMode(mode);
-}
 
 const healthFunctionsLayout = {
   insights: false,
@@ -1913,7 +1768,6 @@ function isVisibleHealthControl(element) {
 function updateHealthFunctionsContext() {
   const insights = currentView === "insights";
   const summary = currentView === "thread-network-summary";
-  const eligible = currentDataset?.entry?.healthEligible === true;
   const panel = document.getElementById("panel-functions");
   const dataset = document.getElementById("panel-dataset");
   const disclosure = document.getElementById("btn-toggle-panel-dataset");
@@ -1958,12 +1812,7 @@ function updateHealthFunctionsContext() {
   caption.textContent = [
     source.selectedOptions[0]?.textContent, selected.selectedOptions[0]?.textContent, fetchStatus,
   ].filter(Boolean).join(" · ");
-  document.getElementById("health-insights-navigation").hidden = !eligible;
-  document.getElementById("health-insights-results-header").hidden = !eligible;
-  for (const area of ["assessment", "findings", "comparison", "roster"]) {
-    document.getElementById(`health-functions-${area}`).hidden = !eligible
-      || (area === "assessment" ? healthInsightsTab === "comparison" : area !== healthInsightsTab);
-  }
+  document.getElementById("health-functions-roster").hidden = healthInsightsTab !== "roster";
   if (!insights) healthFunctionsLayout.drawerOpen = false;
   const drawer = insights && healthFunctionsNarrow.matches && healthFunctionsLayout.drawerOpen;
   document.querySelector(".dashboard-shell").classList.toggle("health-functions-drawer-open", drawer);
@@ -2014,7 +1863,7 @@ function updateHealthFunctionsContext() {
   }
   if (panel.contains(document.activeElement) && !isVisibleHealthControl(document.activeElement)) {
     const target = unavailable ? document.getElementById("btn-functions-panel-toggle")
-      : document.getElementById(eligible ? `health-tab-${healthInsightsTab}` : "btn-toggle-panel-dataset");
+      : document.getElementById(`health-tab-${healthInsightsTab}`);
     if (isVisibleHealthControl(target)) target.focus({ preventScroll: true });
   }
 }
@@ -2070,39 +1919,30 @@ document.addEventListener("focusin", (event) => {
 });
 
 function renderHealthResultsContext() {
-  const title = { findings: "Findings", comparison: "Comparison", roster: "Device Roster" }[healthInsightsTab];
+  const title = { attention: "Needs attention", changes: "What changed", roster: "Devices" }[healthInsightsTab];
   document.getElementById("health-insights-title").textContent = title;
-  const assessment = healthInsightsState.assessment;
+  const { result, roster, rosterError } = healthInsightsState;
   const context = [];
-  if (healthInsightsTab !== "comparison") {
-    if (assessment) {
-      const observedAt = Date.parse(assessment.observedAt);
-      context.push(Number.isFinite(observedAt)
-        ? `Observed ${new Date(observedAt).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC")}`
-        : "Observation time unavailable");
-      context.push(healthAssessmentHistoryState.mode === "pinned" ? "Pinned" : "Latest");
-      if (healthInsightsTab === "findings") {
-        const rows = projectHealthSummaryRows(assessment.findingGroups || [], healthInsightsViewState);
-        context.push(`${rows.length} matching groups`);
-      } else if (healthInsightsState.roster) {
-        context.push(`${healthInsightsState.roster.filteredTotal} matching / ${healthInsightsState.roster.total} roster devices`);
-      } else context.push(healthInsightsState.rosterError || "Loading roster…");
-    } else context.push(healthInsightsState.error || (healthInsightsState.loading ? "Loading assessment…" : "Assessment unavailable"));
+  if (result?.check && healthInsightsTab !== "changes") {
+    context.push(`Checked ${formatCheckTime(result.check.collectedAt)}`);
+    if (showsPastCheck()) context.push("Past check");
+    if (healthInsightsTab === "roster") {
+      context.push(roster ? `${roster.filteredTotal} matching / ${roster.total} devices` : rosterError || "Loading devices…");
+    }
   }
+  if (healthInsightsState.loading) context.push("Loading…");
   document.getElementById("health-insights-summary").textContent = context.join(" · ");
-  const { active } = healthActiveRestrictions(healthInsightsTab, healthInsightsViewState, healthRosterViewState);
+  document.getElementById("health-insights-workspace").setAttribute("aria-busy", String(healthInsightsState.loading));
+  const active = activeRosterFilters(healthRosterViewState);
   const filters = document.getElementById("btn-health-filters");
+  filters.hidden = healthInsightsTab !== "roster";
   filters.textContent = active.length === 0 ? "Filters" : `${active.length} filter${active.length === 1 ? "" : "s"}`;
   filters.setAttribute("aria-label", `${title}: ${filters.textContent}. Open controls`);
 }
 
 document.getElementById("btn-health-filters")?.addEventListener("click", () => {
   setFunctionsPanelCollapsed(false);
-  const { first, active } = healthActiveRestrictions(healthInsightsTab, healthInsightsViewState, healthRosterViewState);
-  const restriction = document.querySelector(active[0] || first);
-  const target = isVisibleHealthControl(restriction) ? restriction
-    : Array.from(document.querySelectorAll(`#health-functions-${healthInsightsTab} button:not(:disabled), #health-functions-${healthInsightsTab} select:not(:disabled)`))
-      .find(isVisibleHealthControl) || document.getElementById("btn-device-status-close");
+  const target = document.querySelector(activeRosterFilters(healthRosterViewState)[0] || "#health-roster-search");
   if (isVisibleHealthControl(target)) {
     healthFunctionsLayout.scrollPending = null;
     target.focus({ preventScroll: true });
@@ -2200,7 +2040,7 @@ const WORKSPACE_VIEWS = Object.freeze([
     buttonId: "btn-insights",
     panelId: "view-insights",
     onActivate: () => {
-      if (!healthInsightsViewState.detailsOpen) contextDetailsController.setCollapsed(true);
+      contextDetailsController.setCollapsed(true);
       renderNetworkInsights();
     },
   },
@@ -2225,15 +2065,13 @@ function switchView(newView) {
     stopHealthPurgePolling();
   }
   if (currentView === "insights" && newView !== "insights") {
-    healthInsightsViewState.detailsOpen = false;
-    findingDeviceReturnContext = null;
-    document.getElementById("btn-back-to-health-finding")?.setAttribute("hidden", "");
-    setContextDetailsMode("device");
+    setHealthItemReturn(null);
+    document.getElementById("device-details")?.classList.remove("roster-selected");
   }
   currentView = newView;
   activateViewStatus(newView, currentDataset);
   if (newView === "insights") publishHealthInsightsStatus();
-  updateHealthRefreshControls();
+  updateHealthProcessControls();
 
   WORKSPACE_VIEWS.forEach(({ view, buttonId, panelId }) => {
     const isActive = view === newView;
@@ -2250,11 +2088,6 @@ function switchView(newView) {
 
   const moreInfoButton = document.getElementById("btn-more-info");
   if (moreInfoButton) moreInfoButton.hidden = newView !== "table";
-  const healthEligible = currentDataset?.entry?.healthEligible === true;
-  const healthColumnsButton = document.getElementById("btn-health-columns");
-  if (healthColumnsButton) healthColumnsButton.hidden = newView !== "table" || !healthEligible;
-  const healthColoringButton = document.getElementById("btn-health-coloring");
-  if (healthColoringButton) healthColoringButton.hidden = newView !== "topology" || !healthEligible;
   const tableCategoryLabel = document.getElementById("table-column-category-label");
   const tableCategorySelect = document.getElementById("table-column-category");
   if (tableCategoryLabel) tableCategoryLabel.hidden = newView !== "table";
@@ -3346,448 +3179,126 @@ const DIAGNOSTIC_SOURCE_LABELS = Object.freeze({
   link_quality: "Link Quality",
 });
 
-const NETWORK_INSIGHT_DEVICE_LIMIT = 10;
-
-function appendNetworkInsightElement(parent, tagName, text, className = "") {
-  const element = document.createElement(tagName);
-  element.textContent = text;
-  if (className) element.className = className;
-  parent.appendChild(element);
-  return element;
+function currentCheckId() {
+  return healthInsightsState.result?.check?.checkId ?? null;
 }
 
-function selectNetworkInsightConditions(conditions) {
-  const selectedByGroup = new Map();
-  conditions.forEach((condition) => {
-    const groupKey = condition.option.group ?? condition.option.value;
-    const selected = selectedByGroup.get(groupKey);
-    if (condition.triggeredDeviceCount > 0 || !selected) {
-      selectedByGroup.set(groupKey, condition);
-    }
-  });
-  return [...selectedByGroup.values()];
-}
-
-function renderNetworkInsightCondition(parent, condition, eligibleDeviceCount) {
-  const itemEl = document.createElement("li");
-  const triggered = condition.triggeredDeviceCount > 0;
-  itemEl.className = [
-    "network-insight-item",
-    `severity-${condition.option.severity}`,
-    triggered ? "is-triggered" : "is-observed",
-  ].join(" ");
-  appendNetworkInsightElement(itemEl, "h4", condition.option.label);
-
-  if (condition.observedDeviceCount > 0) {
-    const range = condition.minMetricText === condition.maxMetricText
-      ? condition.minMetricText
-      : `${condition.minMetricText} to ${condition.maxMetricText}`;
-    appendNetworkInsightElement(
-      itemEl,
-      "p",
-      `${condition.observedDeviceCount}/${eligibleDeviceCount} devices report values; range ${range}; ${condition.nonTriggeredDeviceCount} not triggering this condition.`,
-      "network-insight-observed",
-    );
-  }
-
-  if (!triggered) return itemEl;
-
-  appendNetworkInsightElement(
-    itemEl,
-    "p",
-    `${condition.option.severity}: ${condition.triggeredDeviceCount} affected device${condition.triggeredDeviceCount === 1 ? "" : "s"}.`,
-    "network-insight-triggered",
-  );
-  const deviceListEl = document.createElement("ul");
-  deviceListEl.className = "network-insight-device-list";
-  condition.triggeredDevices.slice(0, NETWORK_INSIGHT_DEVICE_LIMIT).forEach((device) => {
-    appendNetworkInsightElement(deviceListEl, "li", device.displayName);
-  });
-  itemEl.appendChild(deviceListEl);
-
-  const remainingCount = condition.triggeredDeviceCount - NETWORK_INSIGHT_DEVICE_LIMIT;
-  if (remainingCount > 0) {
-    appendNetworkInsightElement(
-      itemEl,
-      "p",
-      `${remainingCount} additional affected devices.`,
-      "network-insight-remaining",
-    );
-  }
-  return itemEl;
+/** True when the check on screen is not the newest one. */
+function showsPastCheck() {
+  const [newest] = healthInsightsState.checks;
+  return Boolean(newest && currentCheckId() && newest.checkId !== currentCheckId());
 }
 
 function publishHealthInsightsStatus() {
-  const assessment = healthInsightsState.assessment;
-  const acceptedAssessment = assessment?.datasetId === currentDataset?.entry?.value
-    && (healthAssessmentHistoryState.mode !== "pinned"
-      || assessment?.assessmentId === healthAssessmentHistoryState.pinnedAssessmentId)
-    ? assessment : null;
-  if (currentView === "insights" && acceptedAssessment) {
+  if (currentView === "insights" && currentCheckId()) {
     if (healthStatusTimer === null) healthStatusTimer = setInterval(publishHealthInsightsStatus, 60_000);
   } else if (healthStatusTimer !== null) {
     clearInterval(healthStatusTimer);
     healthStatusTimer = null;
   }
-  const status = buildHealthInsightsStatus({
-    dataset: currentDataset,
-    assessment: acceptedAssessment,
-    loading: healthInsightsState.loading || Boolean(assessment && !acceptedAssessment),
-    error: healthInsightsState.error || healthAssessmentHistoryState.targetError,
-    mode: healthAssessmentHistoryState.mode,
-    pinnedAssessmentId: healthAssessmentHistoryState.pinnedAssessmentId,
-    refreshStatus: healthInsightsState.refreshStatus,
-    refreshDetail: healthInsightsState.refreshDetail,
-  });
-  publishViewStatus("insights", status, currentDataset);
+  publishViewStatus("insights", buildHealthStatus({
+    ...healthInsightsState, past: showsPastCheck(),
+  }), currentDataset);
+}
+
+function healthItemActions() {
+  return {
+    inspect: inspectHealthDevice,
+    topologyTargets: (deviceIds) => currentTopologyHealthTargetIds(deviceIds).length,
+    showTopology: showHealthTopologyTargets,
+  };
 }
 
 function renderNetworkInsights() {
   publishHealthInsightsStatus();
-  const contentEl = document.getElementById("network-insights-content");
-  const healthWorkspaceEl = document.getElementById("health-insights-workspace");
-  const navigationEl = document.getElementById("health-insights-navigation");
-  const tableWrapEl = document.getElementById("health-finding-table-wrap");
-  if (!contentEl) return;
-  const healthEligible = currentDataset?.entry?.healthEligible === true;
-  navigationEl?.toggleAttribute("hidden", !healthEligible);
   updateHealthFunctionsContext();
-  document.getElementById("health-insights-filters")?.toggleAttribute("hidden", !healthEligible);
-  healthWorkspaceEl?.toggleAttribute("hidden", !healthEligible);
-  contentEl.toggleAttribute("hidden", healthEligible);
-  renderHealthAssessmentHistory(
-    document.getElementById("health-assessment-history"),
-    {
-      ...healthAssessmentHistoryState,
-      assessment: healthInsightsState.assessment,
-      loading: healthInsightsState.loading,
-      selectedAssessmentId: healthAssessmentHistoryState.mode === "pinned"
-        ? healthAssessmentHistoryState.pinnedAssessmentId
-        : healthInsightsState.assessment?.assessmentId ?? null,
-    },
-    {
-      followLatest: followLatestHealthAssessment,
-      selectAssessment: selectHealthAssessment,
-      selectOldest: () => {
-        void loadHealthAssessmentHistoryPage(0, {
-          selectedAssessmentId: null, selectOldest: true, announce: true,
-        });
-      },
-      page: (offset) => {
-        void loadHealthAssessmentHistoryPage(offset, { announce: true });
-      },
-      retry: () => { void retryHealthAssessmentHistory(); },
-      retryTarget: () => { void refreshHealthAssessment(); },
-      chooserToggle: (open) => { healthAssessmentHistoryState.chooserOpen = open; },
-    },
-  );
-  if (healthEligible) {
-    if (currentView === "insights" && healthInsightsTab === "findings"
-        && isVisibleHealthControl(tableWrapEl)) {
-      healthInsightsViewState.tableScrollTop = tableWrapEl.scrollTop;
-      healthInsightsViewState.tableScrollLeft = tableWrapEl.scrollLeft;
-    }
-    const assessment = healthInsightsState.assessment;
-    if (assessment) {
-      applyHealthAssessmentPresentation(assessment);
-      if (currentDataset?.entry?.value === assessment.datasetId) {
-        currentDataset.healthAssessment = assessment;
-      }
-      const visibleRows = projectHealthSummaryRows(
-        assessment.findingGroups || [], healthInsightsViewState,
-      );
-      if (healthInsightsViewState.selectedGroupId && !visibleRows.some(
-        ({ groupId }) => groupId === healthInsightsViewState.selectedGroupId,
-      )) {
-        healthInsightsViewState.selectedGroupId = null;
-        healthInsightsViewState.selectedFindingId = null;
-        healthInsightsViewState.selectedEndpointId = null;
-        healthInsightsViewState.detailsOpen = false;
-        setContextDetailsMode("device");
-        contextDetailsController.setCollapsed(true);
-      }
-    }
-    renderHealthInsights(healthWorkspaceEl, healthInsightsState, healthInsightsViewState, {
-      selectGroup: selectHealthFindingGroup,
-      availableTargets: countAvailableHealthTargets,
-      availableTopologyTargets: countAvailableTopologyHealthTargets,
-      canInspectDevice: (deviceId) => Boolean(findCurrentDeviceRecord(deviceId)),
-      inspectEndpoint: inspectHealthFindingEndpoint,
-      inspectRelatedDevice: inspectHealthRelatedDevice,
-      inspectDevice: (group) => {
-        const deviceId = group.deviceIds[0];
-        const finding = group.findings.find(({ deviceIds = [] }) => deviceIds.includes(deviceId));
-        inspectHealthFindingEndpoint(group.groupId, finding?.findingId ?? null, deviceId);
-      },
-      changeSort: (sort) => {
-        healthInsightsViewState.sort = sort;
-        healthInsightsViewState.sortWasChanged = true;
-        document.getElementById("health-findings-sort").value = sort.column;
-        renderNetworkInsights();
-      },
-      restCoverageOpen: (open) => { healthInsightsViewState.restCoverageOpen = open; },
-    });
-    document.getElementById("health-findings-sort").value = healthInsightsViewState.sort.column;
-    const findingCount = assessment
-      ? projectHealthSummaryRows(assessment.findingGroups || [], healthInsightsViewState).length : null;
-    document.getElementById("health-findings-count").textContent = findingCount === null ? "" : String(findingCount);
-    document.getElementById("health-tab-findings").setAttribute("aria-label",
-      formatHealthInsightsTabAccessibleName("Findings", findingCount, "group"));
-    const rosterCount = healthInsightsState.roster
-      ? healthInsightsState.roster.filteredTotal : null;
-    document.getElementById("health-roster-count").textContent = rosterCount === null
-      ? "" : String(rosterCount);
-    document.getElementById("health-tab-roster").setAttribute("aria-label",
-      formatHealthInsightsTabAccessibleName("Device Roster", rosterCount, "device"));
-    for (const { id, buttonId, panelId } of HEALTH_INSIGHTS_TABS) {
-      const active = healthInsightsTab === id;
-      const button = document.getElementById(buttonId);
-      button.setAttribute("aria-selected", String(active));
-      button.tabIndex = active ? 0 : -1;
-      document.getElementById(panelId).hidden = !active;
-    }
-    const rosterWrap = document.querySelector(".health-roster-table-wrap");
-    if (currentView === "insights" && healthInsightsTab === "roster"
-        && isVisibleHealthControl(rosterWrap)) {
-      healthRosterViewState.tableScrollTop = rosterWrap.scrollTop;
-      healthRosterViewState.tableScrollLeft = rosterWrap.scrollLeft;
-    }
-    renderHealthRoster(document.getElementById("health-roster"), healthInsightsState.roster,
-      { ...healthRosterViewState, loading: healthInsightsState.rosterLoading,
-        error: healthInsightsState.rosterError }, {
-        select: selectRosterDevice,
-        page: (offset, action) => {
-          rosterNavigationGeneration += 1;
-          healthRosterViewState.pageFocusTarget = action;
-          void loadRosterPage(offset);
-        },
-        pageSize: changeRosterPageSize,
-        sort: changeRosterSort,
-        focusRestored: () => {
-          healthRosterViewState.sortFocusColumn = null;
-          healthRosterViewState.pageFocusTarget = null;
-        },
-      });
-    const newRosterWrap = document.querySelector(".health-roster-table-wrap");
-    if (newRosterWrap) {
-      newRosterWrap.scrollTop = healthRosterViewState.tableScrollTop;
-      newRosterWrap.scrollLeft = healthRosterViewState.tableScrollLeft;
-    }
-    const endpointSelectionAvailable =
-      healthInsightsState.capabilities?.comparisonEndpointSelection === 1;
-    const previousComparisonWrap = document.querySelector(".health-comparison-table-wrap");
-    if (currentView === "insights" && healthInsightsTab === "comparison"
-        && isVisibleHealthControl(previousComparisonWrap)) {
-      healthInsightsViewState.comparisonTableScrollTop = previousComparisonWrap.scrollTop;
-      healthInsightsViewState.comparisonTableScrollLeft = previousComparisonWrap.scrollLeft;
-    }
-    const comparisonEl = document.getElementById("health-comparison");
-    if (tableWrapEl) tableWrapEl.hidden = false;
-    if (healthInsightsTab === "comparison" && currentView === "insights") {
-      renderHealthComparison({
-        controls: document.getElementById("health-comparison-controls"),
-        results: comparisonEl,
-      }, healthInsightsState.comparisonPage,
-        healthInsightsState.comparison, {
-          supportLoading: healthInsightsState.loading && !healthInsightsState.capabilities
-            && !healthInsightsState.error,
-          supportError: healthInsightsState.supportError,
-          capabilityKnown: Boolean(healthInsightsState.capabilities),
-          comparisonReadModel: healthInsightsState.capabilities?.comparisonReadModel === 1,
-          assessmentAvailable: Boolean(healthInsightsState.assessment),
-          assessmentError: healthInsightsState.error,
-          listLoading: healthInsightsState.loading || healthInsightsState.comparisonListLoading,
-          listError: healthInsightsState.comparisonListError,
-          endpointSelection: endpointSelectionAvailable,
-          endpointPages: healthInsightsState.comparisonEndpointPages,
-          latestPresetPage: healthInsightsState.comparisonLatestPresetPage,
-          endpointLoading: healthInsightsState.comparisonEndpointLoading,
-          endpointErrors: healthInsightsState.comparisonEndpointErrors,
-          before: healthInsightsState.comparisonEndpointPages.before?.selected
-            || healthInsightsState.comparisonEndpointPages.before?.items.find(
-              (item) => item.assessmentId === healthInsightsViewState.beforeAssessmentId,
-            )
-            || healthInsightsState.comparisonEndpointPages.after?.defaultBefore,
-          after: healthInsightsState.comparisonEndpointPages.after?.selected
-            || healthInsightsState.comparisonEndpointPages.after?.items.find(
-              (item) => item.assessmentId === healthInsightsViewState.afterAssessmentId,
-            )
-            || healthInsightsState.comparisonEndpointPages.after?.defaultAfter,
-          beforeAssessmentId: healthInsightsViewState.beforeAssessmentId,
-          afterAssessmentId: healthInsightsViewState.afterAssessmentId,
-          beforeHistoryOffset: healthInsightsViewState.beforeHistoryOffset,
-          afterHistoryOffset: healthInsightsViewState.afterHistoryOffset,
-          endpointPairLoading: healthInsightsState.comparisonEndpointPairLoading,
-          endpointPairError: healthInsightsState.comparisonEndpointPairError,
-          endpointUnavailable: healthInsightsState.comparisonEndpointUnavailable,
-          presetLoading: healthInsightsState.comparisonPresetLoading,
-          presetError: healthInsightsState.comparisonPresetError,
-          comparisonPolicyDigest: healthInsightsState.capabilities?.comparisonPolicyDigest,
-          comparisonVersion: healthInsightsState.capabilities?.comparisonVersion,
-          detailLoading: healthInsightsState.comparisonDetailLoading,
-          detailError: healthInsightsState.comparisonDetailError,
-          comparisonId: healthInsightsViewState.comparisonId,
-          intent: healthInsightsViewState.comparisonIntent,
-          customOpen: healthInsightsViewState.comparisonCustomOpen,
-          detailsOpen: healthInsightsViewState.comparisonDetailsOpen,
-          itemsLoading: healthInsightsState.comparisonEndpointPairLoading
-            || healthInsightsState.comparisonDetailLoading,
-          focusTarget: healthInsightsViewState.comparisonFocusTarget,
-          tableScrollTop: healthInsightsViewState.comparisonTableScrollTop,
-          scope: healthInsightsViewState.comparisonScope,
-          result: healthInsightsViewState.comparisonResult,
-          q: healthInsightsViewState.comparisonSearch,
-          sort: healthInsightsViewState.comparisonSort,
-          direction: healthInsightsViewState.comparisonDirection,
-          controlFocusTarget: healthInsightsViewState.comparisonControlFocusTarget,
-        }, {
-          select: selectComparison, page: loadComparisonPage, items: loadComparisonItems,
-          pageSize: changeComparisonPageSize,
-          retry: () => { void refreshHealthAssessment(); },
-          retryDetail: () => { void healthComparisonDetailController.retrySelected(); },
-          focusRestored: () => { healthInsightsViewState.comparisonFocusTarget = null; },
-          controlFocusRestored: () => {
-            healthInsightsViewState.comparisonControlFocusTarget = null;
-          },
-          endpointSelect: selectComparisonEndpoint,
-          endpointPage: loadComparisonEndpointPage,
-          preset: selectComparisonPreset,
-          customOpen: setComparisonCustomOpen,
-          detailsOpen: (open) => {
-            healthInsightsViewState.comparisonDetailsOpen = open;
-            renderNetworkInsights();
-          },
-          scope: (scope) => changeComparisonFilter("scope", scope),
-          result: (result) => changeComparisonFilter("result", result),
-          search: changeComparisonSearch,
-          order: changeComparisonOrder,
-          canInspect: (deviceId) => Boolean(findCurrentDeviceRecord(deviceId)),
-          inspect: (deviceId) => navigateToHealthTargets("table", { deviceIds: [deviceId] }),
-        });
-    }
-    const updatedComparisonWrap = document.querySelector(".health-comparison-table-wrap");
-    if (currentView === "insights" && healthInsightsTab === "comparison" && updatedComparisonWrap) {
-      updatedComparisonWrap.scrollTop = healthInsightsViewState.comparisonTableScrollTop;
-      updatedComparisonWrap.scrollLeft = healthInsightsViewState.comparisonTableScrollLeft;
-    }
-    if (tableWrapEl) {
-      tableWrapEl.scrollTop = healthInsightsViewState.tableScrollTop;
-      tableWrapEl.scrollLeft = healthInsightsViewState.tableScrollLeft;
-    }
-    renderSelectedHealthFinding();
-    renderHealthRefreshStatus();
-    renderHealthResultsContext();
-    return;
+  renderHealthNights(document.getElementById("health-night"), healthInsightsState.checks,
+    healthInsightsState.pinnedCheckId);
+  const focusKey = document.activeElement?.dataset?.healthFocusKey;
+  renderHealthAttention(document.getElementById("health-attention"), healthInsightsState, healthItemActions());
+  renderHealthChanges(document.getElementById("health-changes"), healthInsightsState, healthItemActions());
+  if (focusKey) focusHealthTarget(focusKey);
+  const setCount = (tab, label, count, unit) => {
+    document.getElementById(`health-${tab}-count`).textContent = count === null ? "" : String(count);
+    document.getElementById(`health-tab-${tab}`).setAttribute("aria-label",
+      formatHealthInsightsTabAccessibleName(label, count, unit));
+  };
+  setCount("attention", "Needs attention", currentCheckId() ? healthInsightsState.result.items.length : null, "item");
+  setCount("changes", "What changed", countHealthChanges(healthInsightsState.changes), "change");
+  setCount("roster", "Devices", healthInsightsState.roster?.filteredTotal ?? null, "device");
+  for (const { id } of HEALTH_INSIGHTS_TABS) {
+    const active = healthInsightsTab === id;
+    const button = document.getElementById(`health-tab-${id}`);
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+    document.getElementById(`health-panel-${id}`).hidden = !active;
   }
-  renderLegacyNetworkInsights(contentEl, currentDataset);
+  saveRosterScroll();
+  renderHealthRoster(document.getElementById("health-roster"), healthInsightsState.roster,
+    { ...healthRosterViewState, loading: healthInsightsState.rosterLoading,
+      error: healthInsightsState.rosterError }, {
+      select: selectRosterDevice,
+      page: (offset, action) => {
+        rosterNavigationGeneration += 1;
+        healthRosterViewState.pageFocusTarget = action;
+        void loadRosterPage(offset);
+      },
+      pageSize: changeRosterPageSize,
+      sort: changeRosterSort,
+      focusRestored: () => {
+        healthRosterViewState.sortFocusColumn = null;
+        healthRosterViewState.pageFocusTarget = null;
+      },
+    });
+  const rosterWrap = document.querySelector(".health-roster-table-wrap");
+  if (rosterWrap) {
+    rosterWrap.scrollTop = healthRosterViewState.tableScrollTop;
+    rosterWrap.scrollLeft = healthRosterViewState.tableScrollLeft;
+  }
+  renderHealthResultsContext();
 }
 
-function renderLegacyNetworkInsights(contentEl, dataset) {
-  contentEl.replaceChildren();
-
-  if (!dataset) {
-    appendNetworkInsightElement(
-      contentEl,
-      "p",
-      "Load a dataset to view network diagnostic insights.",
-      "network-insights-empty",
-    );
-    return;
-  }
-
-  if (dataset.entry.healthEligible === false) {
-    appendNetworkInsightElement(
-      contentEl,
-      "p",
-      "Health assessment is unavailable for this dataset.",
-      "network-insights-empty",
-    );
-    return;
-  }
-
-  const model = aggregateNetworkDiagnosticsForRows(dataset.rows);
-  if (model.eligibleDeviceCount === 0) {
-    appendNetworkInsightElement(
-      contentEl,
-      "p",
-      "No eligible Thread devices are available in this dataset.",
-      "network-insights-empty",
-    );
-    return;
-  }
-  if (model.evaluableDeviceCount === 0) {
-    appendNetworkInsightElement(
-      contentEl,
-      "p",
-      "Eligible Thread devices do not provide diagnostic metrics.",
-      "network-insights-empty",
-    );
-    return;
-  }
-
-  appendNetworkInsightElement(
-    contentEl,
-    "p",
-    `${model.evaluableDeviceCount}/${model.eligibleDeviceCount} Thread devices provide diagnostic metrics.`,
-    "network-insights-coverage",
-  );
-  model.sources.forEach((source) => {
-    const sectionEl = document.createElement("section");
-    sectionEl.className = "network-insights-source";
-    appendNetworkInsightElement(
-      sectionEl,
-      "h3",
-      DIAGNOSTIC_SOURCE_LABELS[source.source] ?? source.source,
-    );
-    const listEl = document.createElement("ul");
-    listEl.className = "network-insights-list";
-    selectNetworkInsightConditions(source.conditions).forEach((condition) => {
-      listEl.appendChild(renderNetworkInsightCondition(
-        listEl,
-        condition,
-        model.eligibleDeviceCount,
-      ));
-    });
-    sectionEl.appendChild(listEl);
-    contentEl.appendChild(sectionEl);
-  });
+function saveRosterScroll() {
+  const wrap = document.querySelector(".health-roster-table-wrap");
+  if (currentView !== "insights" || healthInsightsTab !== "roster" || !isVisibleHealthControl(wrap)) return;
+  healthRosterViewState.tableScrollTop = wrap.scrollTop;
+  healthRosterViewState.tableScrollLeft = wrap.scrollLeft;
 }
 
-function applyHealthAssessmentPresentation(assessment) {
-  const matchingAssessment = assessment && currentDataset?.entry?.healthEligible === true &&
-    assessment.datasetId === currentDataset.entry.value
-    ? assessment
-    : null;
-  const findings = matchingAssessment
-    ? projectVisibleHealthFindingGroups(matchingAssessment.findingGroups).flatMap(
-      (group) => group.findings || [],
-    )
-    : [];
-  setTopologyHealthFindings(findings, healthTopologyColoringEnabled && matchingAssessment !== null);
-  setTableHealthFindings(findings, matchingAssessment?.observedAt ?? "", matchingAssessment !== null);
+function focusHealthTarget(focusKey) {
+  const target = [...document.querySelectorAll("#view-insights [data-health-focus-key]")]
+    .find(({ dataset }) => dataset.healthFocusKey === focusKey);
+  for (let parent = target?.closest("details"); parent; parent = parent.parentElement?.closest("details")) {
+    parent.open = true;
+  }
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "nearest" });
+  return Boolean(target);
+}
+
+/** Only listed devices are coloured; every other device stays neutral. */
+function applyHealthPresentation() {
+  const { result } = healthInsightsState;
+  const items = currentCheckId() ? result.items.map((item) => ({
+    deviceIds: item.devices.map(({ deviceId }) => deviceId), title: item.title, severity: item.severity,
+  })) : [];
+  setTopologyHealthFindings(
+    items.map((item) => ({ ...item, status: item.severity === "problem" ? "poor" : "moderate" })),
+    healthTopologyColoringEnabled && items.length > 0,
+  );
+  setTableHealthItems(items, result?.check?.collectedAt ?? "", currentCheckId() !== null);
   updateHealthPresentationControls();
-}
-
-function getCurrentHealthAssessment() {
-  const entry = currentDataset?.entry;
-  const assessment = healthInsightsState.assessment;
-  return entry?.healthEligible === true && assessment?.datasetId === entry.value &&
-    !healthInsightsState.error
-    ? assessment
-    : null;
 }
 
 function setHealthColoringEnabled(enabled) {
   healthTopologyColoringEnabled = enabled === true;
   healthColoringPreferenceSet = true;
   writeBooleanPreference(HEALTH_COLORING_PREFERENCE_KEY, healthTopologyColoringEnabled);
-  applyHealthAssessmentPresentation(getCurrentHealthAssessment());
-  renderNetworkInsights();
-  renderHealthStatusSummary();
+  applyHealthPresentation();
 }
 
 function enableHealthColoringOnFirstInsightsVisit() {
-  if (currentView !== "insights" || healthColoringPreferenceSet || !getCurrentHealthAssessment()) return;
+  if (currentView !== "insights" || healthColoringPreferenceSet || !currentCheckId()) return;
   setHealthColoringEnabled(true);
 }
 
@@ -3802,96 +3313,47 @@ function setHealthColumnsEnabled(enabled) {
 }
 
 function updateHealthPresentationControls() {
-  const healthEligible = currentDataset?.entry?.healthEligible === true;
-  const available = getCurrentHealthAssessment() !== null;
-  const coloringButton = document.getElementById("btn-health-coloring");
-  if (coloringButton) {
-    coloringButton.hidden = currentView !== "topology" || !healthEligible;
-    coloringButton.disabled = !available;
-    coloringButton.setAttribute("aria-pressed", String(healthTopologyColoringEnabled));
-    coloringButton.classList.toggle("active", healthTopologyColoringEnabled);
-    coloringButton.title = available
-      ? `${healthTopologyColoringEnabled ? "Hide" : "Show"} health coloring`
-      : "Health coloring is unavailable until an assessment is loaded for this dataset";
-  }
-  const columnsButton = document.getElementById("btn-health-columns");
-  if (columnsButton) {
-    columnsButton.hidden = currentView !== "table" || !healthEligible;
-    columnsButton.disabled = !available;
-    columnsButton.setAttribute("aria-pressed", String(healthTableColumnsEnabled));
-    columnsButton.classList.toggle("active", healthTableColumnsEnabled);
-    columnsButton.title = available
-      ? `${healthTableColumnsEnabled ? "Hide" : "Show"} health columns in table view`
-      : "Health columns are unavailable until an assessment is loaded for this dataset";
+  const available = currentCheckId() !== null;
+  for (const [id, view, enabled, subject] of [
+    ["btn-health-coloring", "topology", healthTopologyColoringEnabled, "coloring"],
+    ["btn-health-columns", "table", healthTableColumnsEnabled, "columns in table view"],
+  ]) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    button.hidden = currentView !== view;
+    button.disabled = !available;
+    button.setAttribute("aria-pressed", String(enabled));
+    button.classList.toggle("active", enabled);
+    button.title = available ? `${enabled ? "Hide" : "Show"} health ${subject}`
+      : `Health ${subject} needs a stored check`;
   }
 }
 
 function renderHealthStatusSummary() {
-  renderHealthStatus(document.getElementById("health-status-summary"), {
-    ...healthInsightsState,
-  });
+  renderHealthStatus(document.getElementById("health-status-summary"), healthInsightsState);
 }
 
-function updateHealthRefreshControls() {
-  const visible = currentView === "insights" && currentDataset?.entry?.healthEligible === true;
-  const refreshButton = document.getElementById("btn-health-refresh");
-  const cancelButton = document.getElementById("btn-health-refresh-cancel");
+function updateHealthProcessControls() {
+  const visible = currentView === "insights";
+  const processButton = document.getElementById("btn-health-process");
+  const cancelButton = document.getElementById("btn-health-process-cancel");
   const pending = ["running", "cancelling"].includes(healthInsightsState.refreshStatus);
-  if (refreshButton) {
-    refreshButton.hidden = !visible;
-    refreshButton.disabled = pending;
-  }
-  if (cancelButton) {
-    cancelButton.hidden = !visible || !pending;
-    cancelButton.disabled = healthInsightsState.refreshStatus === "cancelling";
-  }
-}
-
-function renderHealthRefreshStatus() {
-  const contentEl = document.getElementById("health-insights-empty");
-  if (!contentEl || currentView !== "insights" || !healthInsightsState.refreshStatus) return;
-  const message = document.createElement("p");
-  const status = healthInsightsState.refreshStatus;
-  message.className = ["error", "unconfirmed"].includes(status) ? "network-insights-empty error" : "network-insights-empty";
+  processButton.hidden = !visible;
+  processButton.disabled = pending;
+  cancelButton.hidden = !visible || !pending;
+  cancelButton.disabled = !healthInsightsState.refreshJobId || healthInsightsState.refreshStatus === "cancelling";
+  const { refreshStatus: status, refreshDetail: detail } = healthInsightsState;
+  const message = document.getElementById("health-process-status");
   message.textContent = {
-    running: "Processing cached dataset...",
-    cancelling: "Cancelling health processing...",
-    cancelled: "Health processing cancelled.",
-    completed: healthInsightsState.refreshOutcome === true
-      ? "Completed: processed cached dataset."
-      : "Already current: cached dataset assessment is unchanged.",
-    unconfirmed: healthInsightsState.refreshDetail,
-    error: healthInsightsState.refreshDetail || "Health processing failed.",
+    running: "Processing cached files…",
+    cancelling: "Cancelling…",
+    cancelled: "Processing cancelled.",
+    completed: detail,
+    unconfirmed: detail,
+    error: detail || "Processing failed.",
   }[status] || "";
-  if (message.textContent) contentEl.prepend(message);
-}
-
-function selectHealthFindingGroup(groupId) {
-  healthInsightsViewState.selectedGroupId = groupId;
-  healthInsightsViewState.selectedFindingId = null;
-  healthInsightsViewState.selectedEndpointId = null;
-  healthInsightsViewState.detailsOpen = true;
-  contextDetailsState.finding = {
-    assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-    groupId,
-    findingId: healthInsightsViewState.selectedFindingId,
-  };
-  setContextDetailsMode("finding");
-  contextDetailsController.setCollapsed(false);
-  renderNetworkInsights();
-  const selectedButton = document.querySelector(`.health-finding-select[data-group-id="${CSS.escape(groupId)}"]`);
-  const isDesktop = window.matchMedia("(min-width: 1124px)").matches;
-  const focusTarget = isDesktop ? selectedButton : document.getElementById("health-finding-details-heading");
-  requestAnimationFrame(() => {
-    focusTarget?.focus();
-    if (!isDesktop) focusTarget?.scrollIntoView({ block: "start" });
-  });
-}
-
-function resolveHealthFindingGroup(groupId) {
-  return projectVisibleHealthFindingGroups(healthInsightsState.assessment?.findingGroups).find(
-    (group) => group.groupId === groupId,
-  ) ?? null;
+  message.hidden = !message.textContent;
+  message.classList.toggle("error", ["error", "unconfirmed"].includes(status));
 }
 
 function announceHealthInsight(message) {
@@ -3899,190 +3361,22 @@ function announceHealthInsight(message) {
   if (announcement) announcement.textContent = message;
 }
 
-function closeHealthFindingDetails({ restoreFocus = true } = {}) {
-  healthInsightsViewState.detailsOpen = false;
-  contextDetailsController.setCollapsed(true);
-  if (restoreFocus && healthInsightsViewState.selectedGroupId) {
-    const groupId = healthInsightsViewState.selectedGroupId;
-    requestAnimationFrame(() => document.querySelector(
-      `.health-finding-select[data-group-id="${CSS.escape(groupId)}"]`,
-    )?.focus());
-  }
-}
-
-function ensureFindingRosterActionEligibility(model, assessment) {
-  if (healthInsightsState.capabilities?.rosterMutation !== 1 || !assessment) return;
-  for (const item of model.items) {
-    if (!item.isExpanded || item.endpointIds.length !== 1
-        || item.finding.scope !== "device") continue;
-    const deviceId = item.endpointIds[0];
-    const key = `${assessment.assessmentId}\n${deviceId}`;
-    if (findingRosterActionEligibility.has(key) || findingRosterActionPending.has(key)) continue;
-    findingRosterActionPending.add(key);
-    void fetchHealthRosterDevice(
-      assessment.networkId, deviceId, undefined, assessment.assessmentId,
-    ).then((detail) => {
-      findingRosterActionEligibility.set(key, { detail, error: null });
-    }).catch((error) => {
-      findingRosterActionEligibility.set(key, { detail: null, error });
-    }).finally(() => {
-      findingRosterActionPending.delete(key);
-      if (healthInsightsState.assessment?.assessmentId === assessment.assessmentId
-          && healthInsightsViewState.detailsOpen
-          && healthInsightsViewState.selectedGroupId === model.groupId) {
-        renderSelectedHealthFinding();
-      }
-    });
-  }
-}
-
-function findingAffectedItemSelector(group, findingId, endpointId) {
-  const deviceSelector = endpointId ? `[data-device-id="${CSS.escape(endpointId)}"]` : "";
-  const findingSelector = group.scope === "device" && endpointId
-    ? "" : `[data-finding-id="${CSS.escape(findingId)}"]`;
-  return `.health-affected-select${findingSelector}${deviceSelector}`;
-}
-
-function renderSelectedHealthFinding() {
-  if (healthInsightsTab !== "findings" || !healthInsightsViewState.detailsOpen
-      || !healthInsightsViewState.selectedGroupId) return;
-  const group = resolveHealthFindingGroup(healthInsightsViewState.selectedGroupId);
-  if (!group) {
-    closeHealthFindingDetails({ restoreFocus: false });
-    return;
-  }
-  const model = projectHealthFindingDetail(
-    group,
-    healthInsightsViewState.selectedFindingId,
-    healthInsightsViewState.selectedEndpointId,
-  );
-  const assessment = healthInsightsState.assessment;
-  ensureFindingRosterActionEligibility(model, assessment);
-  const heading = document.getElementById("health-finding-details-heading");
-  if (heading) heading.textContent = model.heading;
-  const availableDeviceIds = new Set(
-    (group.deviceIds || []).filter((deviceId) => findCurrentDeviceRecord(deviceId)),
-  );
-  const relatedCurrentDeviceIds = new Set(
-    (model.relatedDevices || [])
-      .map(({ deviceId }) => deviceId)
-      .filter((deviceId) => findCurrentDeviceRecord(deviceId)),
-  );
-  const storedInspectableDeviceIds = new Set();
-  const rosterActionsByDevice = new Map();
-  const rosterActionErrors = new Map();
-  for (const item of model.items) {
-    if (!item.isExpanded || item.endpointIds.length !== 1) continue;
-    const deviceId = item.endpointIds[0];
-    const eligibility = findingRosterActionEligibility.get(
-      `${assessment?.assessmentId}\n${deviceId}`,
-    );
-    if (eligibility?.detail) {
-      storedInspectableDeviceIds.add(deviceId);
-      rosterActionsByDevice.set(deviceId, eligibility.detail.allowedActions || []);
-    } else if (eligibility?.error) {
-      rosterActionErrors.set(deviceId, eligibility.error.message);
-    }
-  }
-  const deviceAvailability = projectFindingDeviceAvailability(
-    availableDeviceIds, storedInspectableDeviceIds,
-  );
-  const inspectableDeviceIds = new Set([
-    ...deviceAvailability.inspectableDeviceIds,
-    ...relatedCurrentDeviceIds,
-  ]);
-  renderHealthFindingDetails(document.getElementById("health-finding-details-content"), model, {
-    mutationAvailable: healthInsightsState.capabilities?.rosterMutation === 1,
-    rosterActionsByDevice,
-    rosterActionErrors,
-    availableTargets: deviceAvailability.availableTargets,
-    availableTopologyTargets: countAvailableTopologyHealthTargets(group),
-    groupDeviceCount: group.deviceIds?.length ?? 0,
-    inspectableDeviceIds,
-    selectFinding: (findingId, endpointId) => {
-      const selection = toggleHealthFindingEndpointSelection(
-        healthInsightsViewState.selectedFindingId,
-        healthInsightsViewState.selectedEndpointId,
-        findingId,
-        endpointId,
-      );
-      healthInsightsViewState.selectedFindingId = selection.findingId;
-      healthInsightsViewState.selectedEndpointId = selection.endpointId;
-      contextDetailsState.finding = {
-        assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-        groupId: healthInsightsViewState.selectedGroupId,
-        findingId: selection.findingId,
-        endpointId: selection.endpointId,
-      };
-      renderSelectedHealthFinding();
-      requestAnimationFrame(() => document.querySelector(
-        findingAffectedItemSelector(group, findingId, endpointId),
-      )?.focus({ preventScroll: true }));
-    },
-    showTopology: (selectedGroupId) => navigateToHealthTargets(
-      "topology", resolveHealthFindingGroup(selectedGroupId),
-    ),
-    showTable: (selectedGroupId) => navigateToHealthTargets(
-      "table", resolveHealthFindingGroup(selectedGroupId),
-    ),
-    inspectDevice: (deviceId, findingId, endpointId, focusKey) => inspectHealthDevice(
-      deviceId, findingId, endpointId, focusKey,
-    ),
-    inspectRelatedDevice: (groupId, findingId, deviceId, focusKey) => inspectHealthRelatedDevice(
-      groupId, findingId, deviceId, focusKey,
-    ),
-    rosterAction: (action, deviceId) => {
-      const detail = findingRosterActionEligibility.get(
-        `${assessment?.assessmentId}\n${deviceId}`,
-      )?.detail;
-      void beginRosterAction(action, deviceId, detail);
-    },
-    compareEndpoints: (selectedGroupId) => compareHealthEndpoints(
-      resolveHealthFindingGroup(selectedGroupId),
-    ),
-    applyFilter: (selectedGroupId) => applyHealthGroupFilter(
-      resolveHealthFindingGroup(selectedGroupId),
-    ),
-  });
-  setContextDetailsMode("finding");
-  contextDetailsController.setCollapsed(false);
-  announceHealthInsight(`Finding details updated: ${model.heading}`);
-}
-
 function findCurrentDeviceRecord(deviceId) {
-  const extAddress = deviceId?.replace(/^extaddr:/, "").toLowerCase();
-  const assessment = healthInsightsState.assessment;
-  if (assessment) {
+  const networkId = healthInsightsState.networkId;
+  if (networkId) {
     const statusFiles = currentDataset
       ? [...new Set([
         ...(currentDataset.loadedFiles ?? currentDataset.entry.files ?? []),
         ...Object.keys(currentDataset.auxiliaryFiles ?? {}),
       ])]
       : [];
-    if (!networkInstanceMatchesId(statusFiles, sourceCapabilities, assessment.networkId)
-        || currentDataset?.entry?.value !== assessment.datasetId) {
-      return null;
-    }
+    if (!networkInstanceMatchesId(statusFiles, sourceCapabilities, networkId)) return null;
   }
-  return currentDataset?.rows?.find(
-    (record) => projectSelectedDevice(record)?.extAddress === extAddress,
-  ) ?? null;
+  return findTableRowByDeviceId(currentDataset?.rows ?? [], deviceId);
 }
 
-function countAvailableHealthTargets(group) {
-  return currentHealthTargetIds(group).length;
-}
-
-function countAvailableTopologyHealthTargets(group) {
-  return currentTopologyHealthTargetIds(group).length;
-}
-
-function currentHealthTargetIds(group) {
-  return [...new Set(group?.deviceIds || [])].filter((deviceId) => findCurrentDeviceRecord(deviceId));
-}
-
-function currentTopologyHealthTargetIds(group) {
-  const resolvedTargets = currentHealthTargetIds(group)
+function currentTopologyHealthTargetIds(deviceIds) {
+  const resolvedTargets = [...new Set(deviceIds)]
     .map((deviceId) => ({ deviceId, nodeId: topologyNodeIdForHealthDevice(deviceId) }))
     .filter(({ nodeId }) => nodeId !== null);
   const nodeCounts = new Map();
@@ -4096,79 +3390,6 @@ function topologyNodeIdForHealthDevice(deviceId) {
   const record = findCurrentDeviceRecord(deviceId);
   const viewModel = record ? getCurrentHealthTopologyViewModel() : null;
   return viewModel ? resolveTopologyNodeId(viewModel, record) : null;
-}
-
-function rememberHealthNavigationContext() {
-  if (healthNavigationContext) return;
-  const tableWrap = document.getElementById("health-finding-table-wrap");
-  const comparisonWrap = document.querySelector(".health-comparison-table-wrap");
-  const rosterWrap = document.querySelector(".health-roster-table-wrap");
-  if (tableWrap) healthInsightsViewState.tableScrollTop = tableWrap.scrollTop;
-  if (comparisonWrap) {
-    healthInsightsViewState.comparisonTableScrollTop = comparisonWrap.scrollTop;
-    healthInsightsViewState.comparisonTableScrollLeft = comparisonWrap.scrollLeft;
-  }
-  if (rosterWrap) {
-    healthRosterViewState.tableScrollTop = rosterWrap.scrollTop;
-    healthRosterViewState.tableScrollLeft = rosterWrap.scrollLeft;
-  }
-  healthNavigationContext = {
-    view: currentView,
-    healthTab: healthInsightsTab,
-    search: document.getElementById("search-input")?.value ?? "",
-    nodeFilter: document.getElementById("node-filter")?.value ?? "all",
-    linkFilter: document.getElementById("link-filter")?.value ?? "default_links",
-    diagnosticFilter: document.getElementById("diagnostic-filter")?.value ?? "all",
-    selectedRecord: deviceInsightsState.record,
-    focusKey: document.activeElement?.dataset?.healthFocusKey ?? null,
-    networkId: healthInsightsState.assessment?.networkId ?? null,
-    datasetId: healthInsightsState.assessment?.datasetId ?? null,
-    insights: currentView === "insights" ? {
-      assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-      view: healthInsightsViewState.view,
-      filters: { ...healthInsightsViewState.filters },
-      sort: { ...healthInsightsViewState.sort },
-      sortWasChanged: healthInsightsViewState.sortWasChanged,
-      selectedGroupId: healthInsightsViewState.selectedGroupId,
-      selectedFindingId: healthInsightsViewState.selectedFindingId,
-      selectedEndpointId: healthInsightsViewState.selectedEndpointId,
-      tableScrollTop: healthInsightsViewState.tableScrollTop,
-      detailsOpen: healthInsightsViewState.detailsOpen,
-      restCoverageOpen: healthInsightsViewState.restCoverageOpen,
-      comparisonId: healthInsightsViewState.comparisonId,
-      comparisonScope: healthInsightsViewState.comparisonScope,
-      comparisonResult: healthInsightsViewState.comparisonResult,
-      comparisonSearch: healthInsightsViewState.comparisonSearch,
-      comparisonSort: healthInsightsViewState.comparisonSort,
-      comparisonDirection: healthInsightsViewState.comparisonDirection,
-      comparisonLimit: healthInsightsViewState.comparisonLimit,
-      comparisonControlFocusTarget: healthInsightsViewState.comparisonControlFocusTarget,
-      comparisonOffset: healthInsightsViewState.comparisonOffset,
-      comparisonItemOffset: healthInsightsViewState.comparisonItemOffset,
-      comparisonIntent: healthInsightsViewState.comparisonIntent,
-      comparisonCustomOpen: healthInsightsViewState.comparisonCustomOpen,
-      comparisonDetailsOpen: healthInsightsViewState.comparisonDetailsOpen,
-      comparisonFocusTarget: healthInsightsViewState.comparisonFocusTarget,
-      comparisonTableScrollTop: healthInsightsViewState.comparisonTableScrollTop,
-      comparisonTableScrollLeft: healthInsightsViewState.comparisonTableScrollLeft,
-      roster: {
-        search: healthRosterViewState.search,
-        presence: healthRosterViewState.presence,
-        rosterState: healthRosterViewState.rosterState,
-        sort: { ...healthRosterViewState.sort },
-        limit: healthRosterViewState.limit,
-        offset: healthRosterViewState.offset,
-        selectedDeviceId: healthRosterViewState.selectedDeviceId,
-        tableScrollTop: healthRosterViewState.tableScrollTop,
-        tableScrollLeft: healthRosterViewState.tableScrollLeft,
-      },
-      beforeAssessmentId: healthInsightsViewState.beforeAssessmentId,
-      afterAssessmentId: healthInsightsViewState.afterAssessmentId,
-      beforeHistoryOffset: healthInsightsViewState.beforeHistoryOffset,
-      afterHistoryOffset: healthInsightsViewState.afterHistoryOffset,
-    } : null,
-  };
-  document.getElementById("btn-health-return")?.removeAttribute("hidden");
 }
 
 function selectTopologyHealthTargets(deviceIds) {
@@ -4202,183 +3423,83 @@ function getCurrentHealthTopologyViewModel() {
   return healthTopologyViewModelCache.viewModel;
 }
 
-function navigateToHealthTargets(view, group, { compare = false } = {}) {
-  const eligibleDeviceIds = view === "topology"
-    ? currentTopologyHealthTargetIds(group)
-    : currentHealthTargetIds(group);
-  if (eligibleDeviceIds.length === 0) return;
-  rememberHealthNavigationContext();
+function showHealthTopologyTargets(deviceIds) {
+  const targets = currentTopologyHealthTargetIds(deviceIds);
+  if (targets.length === 0) return;
+  healthNavigationContext ??= {
+    view: currentView,
+    healthTab: healthInsightsTab,
+    search: document.getElementById("search-input").value,
+    nodeFilter: document.getElementById("node-filter").value,
+    linkFilter: document.getElementById("link-filter").value,
+    diagnosticFilter: document.getElementById("diagnostic-filter").value,
+    selectedRecord: deviceInsightsState.record,
+    focusKey: document.activeElement?.dataset?.healthFocusKey ?? null,
+  };
+  document.getElementById("btn-health-return").hidden = false;
   document.getElementById("node-filter").value = "all";
   document.getElementById("diagnostic-filter").value = "all";
-  if (view === "topology") document.getElementById("link-filter").value = "all_links";
-  const search = compare ? "" : eligibleDeviceIds[0].replace(/^extaddr:/, "");
+  document.getElementById("link-filter").value = "all_links";
+  const search = targets.length === 1 ? targets[0].replace(/^extaddr:/, "") : "";
   document.getElementById("search-input").value = search;
   _currentSearchQuery = parseSearchQuery(search);
-  switchView(view);
+  switchView("topology");
   applySearch();
-  if (view === "topology") {
-    selectTopologyHealthTargets(eligibleDeviceIds);
-  } else {
-    selectTableDeviceById(eligibleDeviceIds[0]);
-  }
+  selectTopologyHealthTargets(targets);
 }
 
-function inspectHealthFindingEndpoint(groupId, findingId, deviceId) {
-  const group = resolveHealthFindingGroup(groupId);
-  if (!group || !group.deviceIds?.includes(deviceId)) return;
-  const finding = group.findings.find(({ findingId: candidateId }) => candidateId === findingId);
-  healthInsightsViewState.selectedGroupId = groupId;
-  healthInsightsViewState.selectedFindingId = finding ? findingId : null;
-  healthInsightsViewState.selectedEndpointId = finding ? deviceId : null;
-  healthInsightsViewState.detailsOpen = true;
-  contextDetailsState.finding = {
-    assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-    groupId,
-    findingId: healthInsightsViewState.selectedFindingId,
-    endpointId: healthInsightsViewState.selectedEndpointId,
-  };
-  inspectHealthDevice(deviceId, healthInsightsViewState.selectedFindingId, deviceId);
+function restoreHealthNavigationContext() {
+  const context = healthNavigationContext;
+  if (!context) return;
+  healthNavigationContext = null;
+  document.getElementById("btn-health-return").hidden = true;
+  document.getElementById("node-filter").value = context.nodeFilter;
+  document.getElementById("link-filter").value = context.linkFilter;
+  document.getElementById("diagnostic-filter").value = context.diagnosticFilter;
+  document.getElementById("search-input").value = context.search;
+  _currentSearchQuery = parseSearchQuery(context.search);
+  healthInsightsTab = context.healthTab;
+  lastRenderedDatasetByView.delete("topology");
+  lastRenderedDatasetByView.delete("table");
+  publishDeviceSelection(context.selectedRecord);
+  switchView(context.view);
+  renderCurrentView({ force: true });
+  requestAnimationFrame(() => {
+    if (!context.focusKey || !focusHealthTarget(context.focusKey)) {
+      document.getElementById(`health-tab-${healthInsightsTab}`)?.focus({ preventScroll: true });
+    }
+  });
 }
 
-function inspectHealthRelatedDevice(groupId, findingId, deviceId, focusKey = null) {
-  const group = resolveHealthFindingGroup(groupId);
-  const relation = projectHealthFindingDetail(group)?.relatedDevices.find(
-    (candidate) => candidate.deviceId === deviceId && candidate.findingId === findingId,
-  );
-  if (!relation) return;
-  const returnFindingId = healthInsightsViewState.selectedFindingId;
-  const returnEndpointId = healthInsightsViewState.selectedEndpointId;
-  healthInsightsViewState.selectedGroupId = groupId;
-  healthInsightsViewState.selectedFindingId = null;
-  healthInsightsViewState.selectedEndpointId = null;
-  healthInsightsViewState.detailsOpen = true;
-  contextDetailsState.finding = {
-    assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-    groupId,
-    findingId: null,
-    endpointId: null,
-  };
-  inspectHealthDevice(deviceId, returnFindingId, returnEndpointId, focusKey, deviceId);
+function setHealthItemReturn(context) {
+  healthItemReturnContext = context;
+  document.getElementById("btn-back-to-health-item").hidden = context === null;
 }
 
-function inspectHealthDevice(deviceId, findingId = null, endpointId = null, focusKey = null, relatedDeviceId = null) {
+function inspectHealthDevice(deviceId, focusKey = null) {
+  if (currentView === "insights") setHealthItemReturn({ tab: healthInsightsTab, focusKey });
   const record = findCurrentDeviceRecord(deviceId);
-  if (healthInsightsViewState.selectedGroupId) {
-    findingDeviceReturnContext = {
-      assessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-      groupId: healthInsightsViewState.selectedGroupId,
-      findingId: findingId ?? healthInsightsViewState.selectedFindingId,
-      endpointId: endpointId ?? healthInsightsViewState.selectedEndpointId,
-      focusKey,
-      relatedDeviceId,
-    };
-  } else {
-    rememberHealthNavigationContext();
-  }
   if (!record) {
-    const assessment = healthInsightsState.assessment;
-    if (!assessment) return;
-    healthRosterViewState.selectedDeviceId = null;
-    healthInsightsState.rosterDetail = null;
-    document.getElementById("btn-back-to-health-finding")?.removeAttribute("hidden");
+    // An offline device is usually not in the loaded dataset; its stored facts and actions still are.
+    if (currentView !== "insights") switchView("insights");
     activateHealthTab("roster");
     void selectRosterDevice(deviceId);
     return;
   }
   document.getElementById("device-details")?.classList.remove("roster-selected");
-  setContextDetailsMode("device");
   contextDetailsController.setCollapsed(false);
   publishDeviceSelection(record);
   setActiveDeviceDetailsPanel("device-insights-panel");
-  document.getElementById("btn-back-to-health-finding")?.removeAttribute("hidden");
   requestAnimationFrame(() => document.getElementById("device-details-heading")?.focus());
 }
 
-function compareHealthEndpoints(group) {
-  navigateToHealthTargets("topology", group, { compare: true });
-}
-
-function applyHealthGroupFilter(group) {
-  if (!group) return;
-  healthInsightsViewState.filters.status = group.status;
-  healthInsightsViewState.filters.scope = group.scope === "observation" ? "network" : group.scope;
-  document.getElementById("health-status-filter").value = group.status;
-  document.getElementById("health-scope-filter").value =
-    group.scope === "observation" ? "network" : group.scope;
-  const evidenceKinds = new Set(group.findings.map((finding) => finding.evidenceKind));
-  const evidenceKind = evidenceKinds.size === 1 ? [...evidenceKinds][0] : "all";
-  healthInsightsViewState.filters.evidenceKind = evidenceKind;
-  document.getElementById("health-evidence-filter").value = evidenceKind;
-  renderNetworkInsights();
-}
-
-function returnToHealthFinding() {
-  const context = findingDeviceReturnContext;
-  findingDeviceReturnContext = null;
-  document.getElementById("btn-back-to-health-finding")?.setAttribute("hidden", "");
-  if (!context || context.assessmentId !== healthInsightsState.assessment?.assessmentId) {
-    announceHealthInsight("The health assessment changed; return to the finding summary.");
-    return;
-  }
-  const group = resolveHealthFindingGroup(context.groupId);
-  if (!group) {
-    announceHealthInsight("The selected finding is no longer available.");
-    return;
-  }
-  const findingId = group.findings.some(({ findingId: candidateId }) => candidateId === context.findingId)
-    ? context.findingId
-    : null;
-  const endpointId = findingId && group.findings.some(({ findingId: candidateId, deviceIds = [] }) =>
-    candidateId === findingId && deviceIds.includes(context.endpointId))
-    ? context.endpointId
-    : null;
-  const relatedDevice = context.relatedDeviceId && projectHealthFindingDetail(group).relatedDevices.some(
-    ({ deviceId }) => deviceId === context.relatedDeviceId,
-  ) ? context.relatedDeviceId : null;
-  healthInsightsViewState.selectedGroupId = context.groupId;
-  healthInsightsViewState.selectedFindingId = findingId;
-  healthInsightsViewState.selectedEndpointId = endpointId;
-  healthInsightsViewState.detailsOpen = true;
-  contextDetailsState.finding = { ...context, findingId, endpointId };
-  if (healthInsightsTab === "findings") {
-    renderSelectedHealthFinding();
-  } else {
-    activateHealthTab("findings");
-  }
-  requestAnimationFrame(() => {
-    const returnTarget = context.focusKey && [...document.querySelectorAll("[data-health-focus-key]")]
-      .find(({ dataset }) => dataset.healthFocusKey === context.focusKey);
-    const focusSelector = relatedDevice
-      ? `.health-related-device-inspect[data-device-id="${CSS.escape(relatedDevice)}"]`
-        + (context.findingId
-          ? `[data-finding-id="${CSS.escape(context.findingId)}"]`
-          : "")
-      : findingId
-        ? findingAffectedItemSelector(group, findingId, endpointId)
-        : `.health-finding-select[data-group-id="${CSS.escape(context.groupId)}"]`;
-    (returnTarget || document.querySelector(focusSelector))?.focus({ preventScroll: true });
-  });
-}
-
-function resetHealthFindingState() {
-  healthInsightsViewState.view = "all";
-  healthInsightsViewState.filters = { status: "all", scope: "all", evidenceKind: "all" };
-  healthInsightsViewState.sort = { column: "priority", direction: "ascending" };
-  healthInsightsViewState.sortWasChanged = false;
-  healthInsightsViewState.selectedGroupId = null;
-  healthInsightsViewState.selectedFindingId = null;
-  healthInsightsViewState.selectedEndpointId = null;
-  healthInsightsViewState.tableScrollTop = 0;
-  healthInsightsViewState.detailsOpen = false;
-  healthInsightsViewState.restCoverageOpen = false;
-  const viewFilter = document.getElementById("health-view-filter");
-  if (viewFilter) viewFilter.value = "all";
-  const sortFilter = document.getElementById("health-findings-sort");
-  if (sortFilter) sortFilter.value = "priority";
-  for (const id of ["health-status-filter", "health-scope-filter", "health-evidence-filter"]) {
-    const element = document.getElementById(id);
-    if (element) element.value = "all";
-  }
+function returnToHealthItem() {
+  const context = healthItemReturnContext;
+  setHealthItemReturn(null);
+  if (!context) return;
+  contextDetailsController.setCollapsed(true);
+  activateHealthTab(context.tab);
+  requestAnimationFrame(() => { if (context.focusKey) focusHealthTarget(context.focusKey); });
 }
 
 function resetHealthRosterViewState() {
@@ -4398,208 +3519,26 @@ function resetHealthRosterViewState() {
   document.getElementById("health-roster-designation").value = "all";
 }
 
-function restoreHealthNavigationContext() {
-  if (!healthNavigationContext) return;
-  const context = healthNavigationContext;
-  healthNavigationContext = null;
-  const assessment = healthInsightsState.assessment;
-  const contextIdentityMatches = context.networkId === assessment?.networkId &&
-    context.datasetId === assessment?.datasetId;
-  if (context.insights && !contextIdentityMatches) {
-    healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;
-    resetHealthFindingState();
-    resetHealthRosterViewState();
-    healthInsightsState.rosterDetail = null;
-    resetHealthComparisonState();
-    contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-    setContextDetailsMode("device");
-    contextDetailsController.setCollapsed(true);
-    document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-    switchView("insights");
-    renderCurrentView({ force: true });
-    return;
-  }
-  document.getElementById("node-filter").value = context.nodeFilter;
-  document.getElementById("link-filter").value = context.linkFilter;
-  document.getElementById("diagnostic-filter").value = context.diagnosticFilter;
-  document.getElementById("search-input").value = context.search;
-  _currentSearchQuery = parseSearchQuery(context.search);
-  if (context.insights) {
-    Object.assign(healthInsightsViewState, context.insights);
-    healthInsightsTab = context.healthTab ?? HEALTH_INSIGHTS_TABS[0].id;
-    Object.assign(
-      healthInsightsViewState,
-      reconcileHealthInsightsSelection(healthInsightsViewState, healthInsightsState.assessment),
-    );
-    document.getElementById("health-view-filter").value = healthInsightsViewState.view;
-    document.getElementById("health-status-filter").value = healthInsightsViewState.filters.status;
-    document.getElementById("health-scope-filter").value = healthInsightsViewState.filters.scope;
-    document.getElementById("health-evidence-filter").value = healthInsightsViewState.filters.evidenceKind;
-    const rosterContext = context.insights.roster;
-    if (rosterContext) {
-      Object.assign(healthRosterViewState, rosterContext, {
-        sort: { ...rosterContext.sort },
-        limit: rosterContext.limit ?? 100,
-        tableScrollLeft: rosterContext.tableScrollLeft ?? 0,
-      });
-      document.getElementById("health-roster-search").value = healthRosterViewState.search;
-      document.getElementById("health-roster-presence").value = healthRosterViewState.presence;
-      document.getElementById("health-roster-designation").value = healthRosterViewState.rosterState;
-    }
-    healthInsightsState.comparisonDetailError = "";
-  }
-  lastRenderedDatasetByView.delete("topology");
-  lastRenderedDatasetByView.delete("table");
-  publishDeviceSelection(context.selectedRecord);
-  switchView(context.view);
-  renderCurrentView({ force: true });
-  if (context.insights?.detailsOpen && healthInsightsViewState.selectedGroupId) {
-    renderSelectedHealthFinding();
-  }
-  requestAnimationFrame(() => {
-    const tableWrap = document.getElementById("health-finding-table-wrap");
-    if (tableWrap) tableWrap.scrollTop = healthInsightsViewState.tableScrollTop;
-    const returnTarget = context.focusKey && [...document.querySelectorAll("[data-health-focus-key]")]
-      .find(({ dataset }) => dataset.healthFocusKey === context.focusKey);
-    if (returnTarget) {
-      returnTarget.focus({ preventScroll: true });
-      return;
-    }
-    if (contextIdentityMatches && context.view === "insights"
-        && context.healthTab === "comparison") {
-      document.getElementById("health-tab-comparison")?.focus({ preventScroll: true });
-    }
-  });
-  document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-}
-
-function resetHealthComparisonState() {
-  healthInsightsState.comparisonResetPendingRefresh = false;
-  resetComparisonEndpointState();
-  healthInsightsState.comparisonListRequestVersion += 1;
-  healthComparisonDetailController.invalidate();
-  healthInsightsState.comparisonPage = null;
-  healthInsightsState.comparisonListLoading = false;
-  healthInsightsState.comparisonListError = "";
-}
-
-function updateSavedComparisonNavigationContext() {
-  const savedInsights = healthNavigationContext?.insights;
-  if (!savedInsights) return;
-  for (const key of [
-    "comparisonId",
-    "comparisonScope",
-    "comparisonResult",
-    "comparisonSearch",
-    "comparisonSort",
-    "comparisonDirection",
-    "comparisonLimit",
-    "comparisonControlFocusTarget",
-    "comparisonOffset",
-    "comparisonItemOffset",
-    "comparisonIntent",
-    "comparisonCustomOpen",
-    "comparisonDetailsOpen",
-    "comparisonFocusTarget",
-    "comparisonTableScrollTop",
-    "comparisonTableScrollLeft",
-    "beforeAssessmentId",
-    "afterAssessmentId",
-    "beforeHistoryOffset",
-    "afterHistoryOffset",
-  ]) {
-    savedInsights[key] = healthInsightsViewState[key];
-  }
-}
-
-function resetHealthComparison() {
-  resetHealthComparisonState();
-  updateSavedComparisonNavigationContext();
-  healthInsightsState.comparisonResetPendingRefresh = healthInsightsState.loading;
-  renderNetworkInsights();
-  if (!healthInsightsState.comparisonResetPendingRefresh
-      && healthInsightsTab === "comparison" && currentView === "insights") {
-    ensureHealthComparisonLoaded();
-  }
-}
-
-function resetHealthWorkflow() {
-  healthNavigationContext = null;
-  findingDeviceReturnContext = null;
-  resetHealthFindingState();
-  healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;
-  resetHealthComparisonState();
-  contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-  setContextDetailsMode("device");
-  contextDetailsController.setCollapsed(true);
-  document.getElementById("btn-back-to-health-finding")?.setAttribute("hidden", "");
-  document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-  switchView("insights");
-  renderNetworkInsights();
-}
-
-function updateSavedFindingNavigationContext() {
-  const savedInsights = healthNavigationContext?.insights;
-  if (!savedInsights) return;
-  for (const key of [
-    "view", "filters", "sort", "sortWasChanged", "selectedGroupId",
-    "selectedFindingId", "selectedEndpointId", "tableScrollTop", "detailsOpen", "restCoverageOpen",
-  ]) {
-    savedInsights[key] = key === "filters"
-      ? { ...healthInsightsViewState.filters }
-      : key === "sort"
-        ? { ...healthInsightsViewState.sort }
-        : healthInsightsViewState[key];
-  }
-}
-
-function updateSavedRosterNavigationContext() {
-  const savedInsights = healthNavigationContext?.insights;
-  if (!savedInsights) return;
-  savedInsights.roster = {
-    search: healthRosterViewState.search,
-    presence: healthRosterViewState.presence,
-    rosterState: healthRosterViewState.rosterState,
-    sort: { ...healthRosterViewState.sort },
-    limit: healthRosterViewState.limit,
-    offset: healthRosterViewState.offset,
-    selectedDeviceId: healthRosterViewState.selectedDeviceId,
-    tableScrollTop: healthRosterViewState.tableScrollTop,
-    tableScrollLeft: healthRosterViewState.tableScrollLeft,
-  };
-}
-
-function resetHealthFindings() {
-  resetHealthFindingState();
-  updateSavedFindingNavigationContext();
-  if (contextDetailsState.mode === "finding") {
-    contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-    setContextDetailsMode("device");
-    contextDetailsController.setCollapsed(true);
-  }
-  renderNetworkInsights();
+function clearRosterSelection() {
+  healthRosterViewState.selectedDeviceId = null;
+  healthRosterViewState.detailVersion += 1;
+  healthInsightsState.rosterDetail = null;
+  healthInsightsState.rosterDetailPresence = null;
+  document.getElementById("device-details").classList.remove("roster-selected");
 }
 
 function resetHealthRoster() {
   clearTimeout(rosterSearchTimer);
   rosterNavigationGeneration += 1;
   healthRosterViewState.requestVersion += 1;
-  healthRosterViewState.detailVersion += 1;
   resetHealthRosterViewState();
-  healthInsightsState.rosterDetail = null;
-  healthInsightsState.rosterDetailPresence = null;
+  clearRosterSelection();
   healthInsightsState.roster = null;
   healthInsightsState.rosterError = "";
   healthInsightsState.rosterLoading = false;
-  document.getElementById("device-details").classList.remove("roster-selected");
   contextDetailsController.setCollapsed(true);
-  updateSavedRosterNavigationContext();
-  if (healthInsightsTab === "roster" && currentView === "insights"
-      && healthInsightsState.assessment) {
-    void loadRosterPage(0);
-  } else {
-    renderNetworkInsights();
-  }
+  if (currentCheckId()) void loadRosterPage(0);
+  else renderNetworkInsights();
 }
 
 const deviceInsightsState = {
@@ -4617,18 +3556,9 @@ function appendDeviceInsightElement(parent, tagName, text, className = "") {
 function renderDeviceInsights(record) {
   const contentEl = document.getElementById("device-insights-panel-content");
   if (!contentEl) return;
-  if (currentDataset?.entry?.healthEligible === true) {
-    renderDeviceHealth(contentEl, {
-      device: healthInsightsState.device,
-      assessment: healthInsightsState.assessment,
-      error: healthInsightsState.deviceError,
-      loading: healthInsightsState.deviceLoading,
-    }, {
-      availableTargets: countAvailableHealthTargets,
-      showTopology: (group) => navigateToHealthTargets("topology", group),
-      showTable: (group) => navigateToHealthTargets("table", group),
-      compareEndpoints: (group) => compareHealthEndpoints(group),
-    });
+  const { device, deviceError: error, deviceLoading: loading } = healthInsightsState;
+  if (record && (device || error || loading)) {
+    renderDeviceHealth(contentEl, { device, error, loading }, healthItemActions());
     return;
   }
   contentEl.replaceChildren();
@@ -4715,8 +3645,6 @@ function initDeviceInsights() {
   renderDeviceInsights(null);
   document.addEventListener(DEVICE_SELECTION_EVENT, (event) => {
     deviceInsightsState.record = event.detail?.record ?? null;
-    contextDetailsState.device.record = deviceInsightsState.record;
-    if (deviceInsightsState.record) setContextDetailsMode("device");
     void refreshSelectedDeviceHealth(deviceInsightsState.record);
   });
 }
@@ -4724,31 +3652,22 @@ function initDeviceInsights() {
 async function refreshSelectedDeviceHealth(record) {
   const projection = projectSelectedDevice(record);
   const requestVersion = ++healthInsightsState.deviceRequestVersion;
+  const checkId = currentCheckId();
   healthInsightsState.device = null;
   healthInsightsState.deviceError = "";
-  healthInsightsState.observations = null;
-  healthInsightsState.deviceLoading = false;
-  if (currentDataset?.entry?.healthEligible !== true) {
-    renderDeviceInsights(record);
-    return;
-  }
-  if (!projection?.hasValidExtAddress || !healthInsightsState.assessment) {
-    renderDeviceInsights(record);
-    return;
-  }
-  healthInsightsState.deviceLoading = true;
+  healthInsightsState.deviceLoading = Boolean(projection?.hasValidExtAddress && checkId);
   renderDeviceInsights(record);
+  if (!healthInsightsState.deviceLoading) return;
   try {
-    const deviceId = `extaddr:${projection.extAddress}`;
     const device = await fetchHealthDevice(
-      healthInsightsState.assessment.assessmentId,
-      deviceId,
+      healthInsightsState.networkId, checkId, `extaddr:${projection.extAddress}`,
     );
     if (requestVersion !== healthInsightsState.deviceRequestVersion) return;
     healthInsightsState.device = device;
   } catch (error) {
     if (requestVersion !== healthInsightsState.deviceRequestVersion) return;
-    healthInsightsState.deviceError = error.message;
+    // A device the check does not know keeps its dataset diagnostics.
+    healthInsightsState.deviceError = error.status === 404 ? "" : error.message;
   } finally {
     if (requestVersion === healthInsightsState.deviceRequestVersion) {
       healthInsightsState.deviceLoading = false;
@@ -4758,8 +3677,8 @@ async function refreshSelectedDeviceHealth(record) {
 }
 
 async function loadRosterPage(offset) {
-  const assessment = healthInsightsState.assessment;
-  if (!assessment) return;
+  const checkId = currentCheckId();
+  if (!checkId) return;
   healthRosterViewState.offset = offset;
   const version = ++healthRosterViewState.requestVersion;
   const query = { ...healthRosterViewState, sort: { ...healthRosterViewState.sort } };
@@ -4768,10 +3687,10 @@ async function loadRosterPage(offset) {
   healthInsightsState.roster = null;
   renderNetworkInsights();
   try {
-    const page = await fetchHealthRoster(assessment.networkId, assessment.assessmentId, query);
+    const page = await fetchHealthRoster(healthInsightsState.networkId, checkId, query);
     if (version !== healthRosterViewState.requestVersion ||
-        assessment.assessmentId !== healthInsightsState.assessment?.assessmentId) return;
-    if (!isHealthRosterPageForQuery(page, assessment.assessmentId, offset, query.limit)) {
+        checkId !== currentCheckId()) return;
+    if (!isHealthRosterPageForQuery(page, checkId, offset, query.limit)) {
       throw new Error("Invalid device roster response for the selected page.");
     }
     healthInsightsState.roster = page;
@@ -4796,23 +3715,22 @@ async function loadRosterPage(offset) {
 
 async function selectRosterDevice(deviceId) {
   rosterNavigationGeneration += 1;
-  const networkId = healthInsightsState.assessment?.networkId;
-  const assessmentId = healthInsightsState.assessment?.assessmentId;
+  const { networkId } = healthInsightsState;
+  const checkId = currentCheckId();
   const version = ++healthRosterViewState.detailVersion;
-  if (!networkId) return;
+  if (!checkId) return;
   healthRosterViewState.selectedDeviceId = deviceId;
   healthInsightsState.rosterDetailPresence = healthInsightsState.roster?.devices.find(
     (device) => device.deviceId === deviceId,
   )?.presenceState;
   renderNetworkInsights();
   try {
-    const detail = await fetchHealthRosterDevice(networkId, deviceId, undefined, assessmentId);
+    const detail = await fetchHealthRosterDevice(networkId, checkId, deviceId);
     if (version !== healthRosterViewState.detailVersion ||
-        assessmentId !== healthInsightsState.assessment?.assessmentId) return;
+        checkId !== currentCheckId()) return;
     healthInsightsState.rosterDetail = detail;
     renderRosterDetailPanel(detail, healthInsightsState.rosterDetailPresence);
     document.getElementById("device-details").classList.add("roster-selected");
-    setContextDetailsMode("device");
     contextDetailsController.setCollapsed(false);
     renderNetworkInsights();
     requestAnimationFrame(() => document.getElementById("health-roster-device-heading")?.focus());
@@ -4820,10 +3738,7 @@ async function selectRosterDevice(deviceId) {
     if (version === healthRosterViewState.detailVersion) {
       healthRosterViewState.selectedDeviceId = null;
       announceHealthInsight(`Device details unavailable: ${error.message}`);
-      if (findingDeviceReturnContext?.assessmentId === assessmentId) {
-        findingDeviceReturnContext = null;
-        document.getElementById("btn-back-to-health-finding")?.setAttribute("hidden", "");
-      }
+      setHealthItemReturn(null);
       renderNetworkInsights();
     }
   }
@@ -4885,7 +3800,7 @@ const ROSTER_ACTION_TITLES = Object.freeze({
 
 const ROSTER_ACTION_DESCRIPTIONS = Object.freeze({
   enroll: "Adds this observed device to the Expected roster for future absence monitoring.",
-  "mark-offline": "Records operator intent only; it does not send a command to disconnect or power off the device. It will no longer be counted as Missing or Offline.",
+  "mark-offline": "Records operator intent only; it does not send a command to disconnect or power off the device. It will no longer be listed as Offline.",
   "clear-offline": "Returns this device to Expected and starts a fresh absence-monitoring epoch.",
   retire: "Removes this device from Expected roster monitoring. Observed facts and history are preserved; unretire it to resume monitoring.",
   unretire: "Returns this device to Expected and starts a fresh absence-monitoring epoch.",
@@ -4907,37 +3822,36 @@ const ROSTER_STATE_LABELS = Object.freeze({
   untracked: "Untracked",
 });
 
+function rosterActionIsCurrent(capture) {
+  return healthInsightsState.networkId === capture.networkId && currentCheckId() === capture.checkId
+    && healthInsightsState.requestVersion === capture.generation;
+}
+
 function beginRosterAction(action, deviceId, knownDetail = null) {
   if (rosterMutationPendingDeviceId) {
     announceHealthInsight("Wait for the pending roster action to finish before starting another.");
     return;
   }
-  const assessment = healthInsightsState.assessment;
-  if (!assessment || healthInsightsState.capabilities?.rosterMutation !== 1) {
+  if (!currentCheckId() || healthInsightsState.capabilities?.rosterMutation !== 1) {
     announceHealthInsight("Roster actions are unavailable on this server.");
     return;
   }
   const capture = {
     action,
     deviceId,
-    networkId: assessment.networkId,
-    datasetId: assessment.datasetId,
-    assessmentId: assessment.assessmentId,
-    generation: healthInsightsState.assessmentRequestVersion,
+    networkId: healthInsightsState.networkId,
+    checkId: currentCheckId(),
+    generation: healthInsightsState.requestVersion,
     navigation: {
       generation: rosterNavigationGeneration,
       tab: healthInsightsTab,
       view: currentView,
       deviceId: healthRosterViewState.selectedDeviceId,
-      groupId: healthInsightsViewState.selectedGroupId,
-      findingId: healthInsightsViewState.selectedFindingId,
     },
   };
   const showConfirmation = (detail) => {
-    if (healthInsightsState.assessment?.networkId !== capture.networkId
-        || healthInsightsState.assessment?.assessmentId !== capture.assessmentId
-        || healthInsightsState.assessmentRequestVersion !== capture.generation) {
-      announceHealthInsight("The assessment changed; reopen roster details before acting.");
+    if (!rosterActionIsCurrent(capture)) {
+      announceHealthInsight("The check changed; reopen the device before acting.");
       return;
     }
     if (!detail.allowedActions?.includes(action)) {
@@ -4996,37 +3910,34 @@ function beginRosterAction(action, deviceId, knownDetail = null) {
     return;
   }
   void fetchHealthRosterDevice(
-    capture.networkId, deviceId, undefined, capture.assessmentId,
+    capture.networkId, capture.checkId, deviceId,
   ).then(showConfirmation).catch((error) => {
     announceHealthInsight(`Roster action context unavailable: ${error.message}`);
   });
 }
 
 async function reconcileCommittedRosterAction(capture) {
-  if (healthInsightsState.datasetId !== capture.datasetId
-      || healthInsightsState.assessment?.networkId !== capture.networkId) return;
-  await refreshHealthAssessment({ refreshRoster: false });
-  if (healthInsightsState.error || !healthInsightsState.assessment) {
-    throw new Error(healthInsightsState.error || "Current assessment could not be refreshed.");
+  if (healthInsightsState.networkId !== capture.networkId) return;
+  await refreshHealth({ refreshRoster: false });
+  if (healthInsightsState.error || !currentCheckId()) {
+    throw new Error(healthInsightsState.error || "Health could not be refreshed.");
   }
   clearRosterMutationRefreshStatus();
-  const currentAssessment = healthInsightsState.assessment;
+  const checkId = currentCheckId();
   await loadRosterPage(healthRosterViewState.offset);
   if (healthInsightsState.rosterError) {
     throw new Error(healthInsightsState.rosterError);
   }
   const detail = await fetchHealthRosterDevice(
-    currentAssessment.networkId, capture.deviceId, undefined, currentAssessment.assessmentId,
+    capture.networkId, checkId, capture.deviceId,
   );
-  if (healthInsightsState.assessment?.assessmentId !== currentAssessment.assessmentId) return;
+  if (currentCheckId() !== checkId) return;
   const navigationIsUnchanged = () => healthInsightsTab === capture.navigation.tab
     && rosterNavigationGeneration === capture.navigation.generation
     && currentView === capture.navigation.view
     && (capture.navigation.tab !== "roster"
       || healthRosterViewState.selectedDeviceId === null
-      || healthRosterViewState.selectedDeviceId === capture.deviceId)
-    && healthInsightsViewState.selectedGroupId === capture.navigation.groupId
-    && healthInsightsViewState.selectedFindingId === capture.navigation.findingId;
+      || healthRosterViewState.selectedDeviceId === capture.deviceId);
   if (!navigationIsUnchanged()) return;
   if (healthInsightsTab !== "roster") return;
   healthRosterViewState.selectedDeviceId = capture.deviceId;
@@ -5050,8 +3961,7 @@ async function reconcileCommittedRosterAction(capture) {
     announceHealthInsight(`Roster action saved; ${changedFilters.join(" and ")} filter changed to All to keep the device visible.`);
     healthRosterViewState.offset = 0;
     await loadRosterPage(0);
-    if (healthInsightsState.assessment?.assessmentId !== currentAssessment.assessmentId
-        || !navigationIsUnchanged()) return;
+    if (currentCheckId() !== checkId || !navigationIsUnchanged()) return;
     if (healthInsightsState.rosterError) {
       throw new Error(healthInsightsState.rosterError);
     }
@@ -5067,14 +3977,11 @@ async function submitRosterAction(event) {
   const capture = activeRosterAction;
   if (!capture) return;
   if (rosterMutationPendingDeviceId === capture.deviceId) return;
-  if (healthInsightsState.assessment?.networkId !== capture.networkId
-      || healthInsightsState.assessment?.assessmentId !== capture.assessmentId
-      || healthInsightsState.datasetId !== capture.datasetId
-      || healthInsightsState.assessmentRequestVersion !== capture.generation) {
+  if (!rosterActionIsCurrent(capture)) {
     document.getElementById("health-roster-action-dialog")?.close();
     activeRosterAction = null;
     activeRosterRequest = null;
-    announceHealthInsight("The selected assessment changed. Reopen details before acting.");
+    announceHealthInsight("The check changed. Reopen the device before acting.");
     return;
   }
   if (!activeRosterRequest) {
@@ -5084,7 +3991,7 @@ async function submitRosterAction(event) {
       expectedRevision: capture.revision,
     };
     if (capture.action === "enroll") {
-      payload.contextAssessmentId = capture.assessmentId;
+      payload.contextCheckId = capture.checkId;
       const deviceLabel = document.getElementById("health-roster-action-label").value.trim();
       if (deviceLabel) payload.deviceLabel = deviceLabel;
     }
@@ -5099,7 +4006,7 @@ async function submitRosterAction(event) {
   confirm.disabled = true;
   cancel.disabled = true;
   rosterMutationPendingDeviceId = capture.deviceId;
-  const savingMessage = "Saving roster change and updating health...";
+  const savingMessage = "Saving roster change...";
   let reconfirmAfterConflict = false;
   if (healthInsightsState.rosterDetail?.deviceId === capture.deviceId) {
     renderRosterDetailPanel(
@@ -5138,9 +4045,6 @@ async function submitRosterAction(event) {
         document.getElementById("health-roster-action-dialog").close();
         activeRosterAction = null;
         status.textContent = "";
-      } else if (error.status === 409
-          && error.code === "reassessment-baseline-unavailable") {
-        status.textContent = `Refresh Health before changing the roster. ${error.message}`;
       } else {
         status.textContent = `Roster action failed (${error.status}): ${error.message}`;
       }
@@ -5159,8 +4063,7 @@ async function submitRosterAction(event) {
       );
     }
     if (reconfirmAfterConflict
-        && healthInsightsState.assessment?.networkId === capture.networkId
-        && healthInsightsState.assessment?.assessmentId === capture.assessmentId) {
+        && healthInsightsState.networkId === capture.networkId && currentCheckId() === capture.checkId) {
       announceHealthInsight(
         "No change was made. The roster changed since confirmation; review the refreshed state and confirm again.",
       );
@@ -5215,1156 +4118,168 @@ function applyRosterFilter() {
   void loadRosterPage(0);
 }
 
-async function loadComparisonPage(offset) {
-  const assessment = healthInsightsState.assessment;
-  if (!assessment) return;
-  const version = ++healthInsightsState.comparisonListRequestVersion;
-  healthInsightsState.comparisonListError = "";
-  healthInsightsState.comparisonListLoading = true;
-  renderNetworkInsights();
-  try {
-    const page = await fetchHealthComparisons(assessment.networkId, assessment.datasetId, offset);
-    if (version !== healthInsightsState.comparisonListRequestVersion ||
-      healthInsightsState.assessment?.datasetId !== assessment.datasetId ||
-      healthInsightsState.assessment?.networkId !== assessment.networkId) return;
-    if (!isComparisonPageForAssessment(page, assessment, offset)) throw new Error("Invalid stored comparison page.");
-    healthInsightsState.comparisonPage = page;
-    healthInsightsViewState.comparisonOffset = offset;
-    healthComparisonDetailController.reconcileSummary();
-  } catch (error) {
-    if (version !== healthInsightsState.comparisonListRequestVersion) return;
-    healthInsightsState.comparisonListError = error.message;
-  } finally {
-    if (version === healthInsightsState.comparisonListRequestVersion) {
-      healthInsightsState.comparisonListLoading = false;
-      renderNetworkInsights();
-    }
-  }
-}
-
-function endpointSelectionEnabled() {
-  return healthInsightsState.capabilities?.comparisonEndpointSelection === 1;
-}
-
-function endpointMetadata(assessmentId) {
-  return findHealthComparisonEndpointMetadata(
-    assessmentId,
-    healthInsightsState.comparisonEndpointPages,
-    healthInsightsState.comparison,
-    healthInsightsState.comparisonPinnedBefore,
-  );
-}
-
-function clearEndpointComparison() {
-  healthInsightsState.comparisonEndpointPairRequestVersion += 1;
-  healthInsightsState.comparisonEndpointPairRequestIdentity = null;
-  healthInsightsState.comparisonEndpointPairLoading = false;
-  healthInsightsState.comparisonEndpointPairError = "";
-  healthInsightsState.comparisonEndpointUnavailable = false;
-  healthInsightsState.comparison = null;
-  healthInsightsState.comparisonQueryIdentity = null;
-}
-
-function resetComparisonEndpointState() {
-  healthInsightsState.comparisonEndpointRevision += 1;
-  healthInsightsState.comparisonPresetRequestVersion += 1;
-  healthInsightsState.comparisonPresetLoading = false;
-  healthInsightsState.comparisonPresetError = "";
-  invalidateComparisonEndpointRequests();
-  healthInsightsState.comparisonEndpointPages = { before: null, after: null };
-  healthInsightsState.comparisonLatestPresetPage = null;
-  healthInsightsState.comparisonPinnedBefore = null;
-  healthInsightsState.comparisonEndpointDefaultsPending = true;
-  healthInsightsState.comparisonEndpointUnavailable = false;
-  healthInsightsViewState.beforeAssessmentId = null;
-  healthInsightsViewState.afterAssessmentId = null;
-  healthInsightsViewState.beforeHistoryOffset = 0;
-  healthInsightsViewState.afterHistoryOffset = 0;
-  healthInsightsViewState.comparisonId = null;
-  healthInsightsViewState.comparisonScope = "all";
-  healthInsightsViewState.comparisonResult = "changed";
-  healthInsightsViewState.comparisonSearch = "";
-  healthInsightsViewState.comparisonSort = "subject";
-  healthInsightsViewState.comparisonDirection = "ascending";
-  healthInsightsViewState.comparisonLimit = 100;
-  healthInsightsViewState.comparisonControlFocusTarget = null;
-  healthInsightsViewState.comparisonOffset = 0;
-  healthInsightsViewState.comparisonItemOffset = 0;
-  healthInsightsViewState.comparisonIntent = "1d";
-  healthInsightsViewState.comparisonCustomOpen = false;
-  healthInsightsViewState.comparisonDetailsOpen = false;
-  healthInsightsViewState.comparisonFocusTarget = null;
-  healthInsightsViewState.comparisonTableScrollTop = 0;
-  clearEndpointComparison();
-}
-
-function resetComparisonTableScroll() {
-  healthInsightsViewState.comparisonTableScrollTop = 0;
-  const wrap = document.querySelector(".health-comparison-table-wrap");
-  if (wrap) wrap.scrollTop = 0;
-}
-
-function invalidateComparisonEndpointRequests(sides = ["before", "after"]) {
-  for (const side of sides) {
-    healthInsightsState.comparisonEndpointRequestVersions[side] += 1;
-    healthInsightsState.comparisonEndpointLoading[side] = false;
-    healthInsightsState.comparisonEndpointErrors[side] = "";
-  }
-}
-
-async function requestComparisonEndpointPage(side, offset, options = {}) {
-  const assessment = healthInsightsState.assessment;
-  if (!assessment || !endpointSelectionEnabled()) return null;
-  const afterAssessmentId = side === "before"
-    ? (options.afterAssessmentId ?? healthInsightsViewState.afterAssessmentId)
-    : null;
-  if (side === "before" && !afterAssessmentId) return null;
-  const selectedAssessmentId = options.selectedAssessmentId
-    ?? healthInsightsViewState[side === "before" ? "beforeAssessmentId" : "afterAssessmentId"];
-  const query = {
-    networkId: assessment.networkId,
-    datasetId: assessment.datasetId,
-    side,
-    afterAssessmentId,
-    selectedAssessmentId,
-    comparisonVersion: healthInsightsState.capabilities?.comparisonVersion,
-    comparisonPolicyDigest: healthInsightsState.capabilities?.comparisonPolicyDigest,
-    offset,
-  };
-  const version = ++healthInsightsState.comparisonEndpointRequestVersions[side];
-  const revision = healthInsightsState.comparisonEndpointRevision;
-  healthInsightsState.comparisonEndpointLoading[side] = true;
-  healthInsightsState.comparisonEndpointErrors[side] = "";
-  renderNetworkInsights();
-  try {
-    const page = await fetchHealthComparisonEndpoints(
-      assessment.networkId, assessment.datasetId, side, offset, undefined, {
-        afterAssessmentId,
-        selectedAssessmentId,
-      },
-    );
-    if (version !== healthInsightsState.comparisonEndpointRequestVersions[side]
-        || revision !== healthInsightsState.comparisonEndpointRevision
-        || healthInsightsState.assessment?.networkId !== query.networkId
-        || healthInsightsState.assessment?.datasetId !== query.datasetId
-        || healthInsightsViewState[
-          side === "before" ? "beforeAssessmentId" : "afterAssessmentId"
-        ] !== selectedAssessmentId
-        || (side === "before"
-          && healthInsightsViewState.afterAssessmentId !== afterAssessmentId)) return null;
-    if (!isHealthComparisonEndpointPageForQuery(page, query)) {
-      throw new Error("Invalid assessment endpoint page.");
-    }
-    healthInsightsState.comparisonEndpointPages[side] = page;
-    if (side === "before" && options.resolveSelection && !selectedAssessmentId) {
-      healthInsightsViewState.beforeAssessmentId = page.predecessor?.assessmentId ?? null;
-    }
-    healthInsightsViewState[side === "before" ? "beforeHistoryOffset" : "afterHistoryOffset"] = offset;
-    return page;
-  } catch (error) {
-    if (version !== healthInsightsState.comparisonEndpointRequestVersions[side]
-        || revision !== healthInsightsState.comparisonEndpointRevision) return null;
-    healthInsightsState.comparisonEndpointErrors[side] = error.message;
-    if (selectedAssessmentId && error.status === 404) {
-      healthInsightsState.comparisonPinnedBefore = null;
-      healthInsightsViewState.beforeAssessmentId = null;
-      healthInsightsViewState.afterAssessmentId = null;
-      clearEndpointComparison();
-      healthInsightsState.comparisonEndpointUnavailable = true;
-    }
-    return null;
-  } finally {
-    if (version === healthInsightsState.comparisonEndpointRequestVersions[side]
-        && revision === healthInsightsState.comparisonEndpointRevision) {
-      healthInsightsState.comparisonEndpointLoading[side] = false;
-      renderNetworkInsights();
-    }
-  }
-}
-
-async function loadComparisonEndpointPair(offset = 0) {
-  const assessment = healthInsightsState.assessment;
-  const beforeAssessmentId = healthInsightsViewState.beforeAssessmentId;
-  const afterAssessmentId = healthInsightsViewState.afterAssessmentId;
-  const policyDigest = healthInsightsState.capabilities?.comparisonPolicyDigest;
-  const comparisonVersion = healthInsightsState.capabilities?.comparisonVersion;
-  if (!assessment || !beforeAssessmentId || !afterAssessmentId || !policyDigest
-      || !comparisonVersion || !endpointSelectionEnabled()) {
-    clearEndpointComparison();
-    healthInsightsViewState.comparisonItemOffset = 0;
-    renderNetworkInsights();
-    return;
-  }
-  const query = {
-    networkId: assessment.networkId,
-    datasetId: assessment.datasetId,
-    beforeAssessmentId,
-    afterAssessmentId,
-    comparisonPolicyDigest: policyDigest,
-    comparisonVersion,
-    scope: healthInsightsViewState.comparisonScope,
-    result: healthInsightsViewState.comparisonResult,
-    q: healthInsightsViewState.comparisonSearch,
-    sort: healthInsightsViewState.comparisonSort,
-    direction: healthInsightsViewState.comparisonDirection,
-    limit: healthInsightsViewState.comparisonLimit,
-    offset,
-  };
-  const version = ++healthInsightsState.comparisonEndpointPairRequestVersion;
-  healthInsightsState.comparisonEndpointPairRequestIdentity = query;
-  healthInsightsState.comparisonEndpointPairLoading = true;
-  healthInsightsState.comparisonEndpointPairError = "";
-  healthInsightsState.comparison = null;
-  healthInsightsState.comparisonQueryIdentity = null;
-  healthInsightsViewState.comparisonItemOffset = offset;
-  renderNetworkInsights();
-  const isCurrent = () => version === healthInsightsState.comparisonEndpointPairRequestVersion
-    && healthInsightsState.assessment?.networkId === query.networkId
-    && healthInsightsState.assessment?.datasetId === query.datasetId
-    && healthInsightsViewState.beforeAssessmentId === query.beforeAssessmentId
-    && healthInsightsViewState.afterAssessmentId === query.afterAssessmentId
-    && healthInsightsViewState.comparisonScope === query.scope
-    && healthInsightsViewState.comparisonResult === query.result
-    && healthInsightsViewState.comparisonSearch === query.q
-    && healthInsightsViewState.comparisonSort === query.sort
-    && healthInsightsViewState.comparisonDirection === query.direction
-    && healthInsightsViewState.comparisonLimit === query.limit
-    && healthInsightsState.capabilities?.comparisonPolicyDigest === query.comparisonPolicyDigest
-    && healthInsightsState.capabilities?.comparisonVersion === query.comparisonVersion;
-  try {
-    const comparison = await fetchHealthComparisonPair(query, offset);
-    if (!isCurrent()) return;
-    if (!isHealthComparisonPairForQuery(comparison, query)) {
-      throw new Error("Invalid comparison response for the selected endpoints.");
-    }
-    if (offset > 0 && comparison.items.length === 0 && comparison.filteredItemCount > 0) {
-      healthInsightsViewState.comparisonItemOffset = 0;
-      await loadComparisonEndpointPair(0);
-      return;
-    }
-    healthInsightsState.comparison = comparison;
-    healthInsightsState.comparisonQueryIdentity = query;
-  } catch (error) {
-    if (!isCurrent()) return;
-    if (error.status === 404) {
-      clearEndpointComparison();
-      healthInsightsState.comparisonEndpointUnavailable = true;
-      healthInsightsState.comparisonEndpointPairError =
-        "A selected assessment is no longer retained. Select new endpoints.";
-      renderNetworkInsights();
-    } else {
-      healthInsightsState.comparisonEndpointPairError = error.message;
-    }
-  } finally {
-    if (isCurrent()) {
-      healthInsightsState.comparisonEndpointPairLoading = false;
-      healthInsightsState.comparisonEndpointPairRequestIdentity = null;
-      renderNetworkInsights();
-    }
-  }
-}
-
-async function selectComparisonPreset(
-  interval, { preserveOffset = false, preserveDisclosure = false } = {},
-) {
-  if (!["1d", "3d", "1w"].includes(interval) || !endpointSelectionEnabled()) return;
-  const assessment = healthInsightsState.assessment;
-  if (!assessment) return;
-  const previousPair = {
-    before: healthInsightsViewState.beforeAssessmentId,
-    after: healthInsightsViewState.afterAssessmentId,
-    offset: healthInsightsViewState.comparisonItemOffset,
-  };
-  const customWasOpen = healthInsightsViewState.comparisonCustomOpen;
-  const requestVersion = ++healthInsightsState.comparisonPresetRequestVersion;
-  const revision = ++healthInsightsState.comparisonEndpointRevision;
-  invalidateComparisonEndpointRequests();
-  healthInsightsState.comparisonPresetLoading = true;
-  healthInsightsState.comparisonPresetError = "";
-  healthInsightsViewState.comparisonIntent = interval;
-  healthInsightsViewState.comparisonCustomOpen = preserveDisclosure && customWasOpen;
-  healthInsightsViewState.comparisonFocusTarget = null;
-  resetComparisonTableScroll();
-  healthInsightsViewState.afterAssessmentId = null;
-  healthInsightsViewState.beforeAssessmentId = null;
-  healthInsightsViewState.comparisonItemOffset = 0;
-  healthInsightsState.comparisonEndpointDefaultsPending = true;
-  healthInsightsState.comparisonEndpointPages = { before: null, after: null };
-  healthInsightsState.comparisonPinnedBefore = null;
-  clearEndpointComparison();
-  renderNetworkInsights();
-  const isCurrent = () => requestVersion === healthInsightsState.comparisonPresetRequestVersion
-    && revision === healthInsightsState.comparisonEndpointRevision
-    && healthInsightsState.assessment?.networkId === assessment.networkId
-    && healthInsightsState.assessment?.datasetId === assessment.datasetId;
-  try {
-    const latestPage = await fetchHealthComparisonEndpoints(
-      assessment.networkId, assessment.datasetId, "after", 0,
-    );
-    const query = {
-      networkId: assessment.networkId,
-      datasetId: assessment.datasetId,
-      side: "after",
-      afterAssessmentId: null,
-      selectedAssessmentId: null,
-      comparisonVersion: healthInsightsState.capabilities?.comparisonVersion,
-      comparisonPolicyDigest: healthInsightsState.capabilities?.comparisonPolicyDigest,
-      offset: 0,
-    };
-    if (!isCurrent()) return;
-    if (!isHealthComparisonEndpointPageForQuery(latestPage, query)) {
-      throw new Error("Invalid latest assessment endpoint page.");
-    }
-    healthInsightsState.comparisonLatestPresetPage = latestPage;
-    const after = latestPage.defaultAfter;
-    const candidate = latestPage.shortcuts.find((item) => item.interval === interval)?.candidate ?? null;
-    healthInsightsViewState.afterAssessmentId = after?.assessmentId ?? null;
-    healthInsightsViewState.beforeAssessmentId = candidate?.assessmentId ?? null;
-    healthInsightsState.comparisonPinnedBefore = candidate;
-    healthInsightsState.comparisonEndpointPages.after = latestPage;
-    healthInsightsState.comparisonEndpointDefaultsPending = false;
-    if (!after) return;
-    const [afterPage, beforePage] = await Promise.all([
-      requestComparisonEndpointPage("after", 0, { selectedAssessmentId: after.assessmentId }),
-      candidate
-        ? requestComparisonEndpointPage("before", 0, {
-          afterAssessmentId: after.assessmentId,
-          selectedAssessmentId: candidate.assessmentId,
-        })
-        : Promise.resolve(null),
-    ]);
-    if (!isCurrent() || !afterPage) return;
-    if (candidate && !beforePage) return;
-    if (candidate) {
-      const offset = preserveOffset
-        && previousPair.before === candidate.assessmentId
-        && previousPair.after === after.assessmentId
-        ? previousPair.offset
-        : 0;
-      await loadComparisonEndpointPair(offset);
-    }
-  } catch (error) {
-    if (isCurrent()) healthInsightsState.comparisonPresetError = error.message;
-  } finally {
-    if (isCurrent()) {
-      healthInsightsState.comparisonPresetLoading = false;
-      renderNetworkInsights();
-    }
-  }
-}
-
-function initializeComparisonEndpoints() {
-  return selectComparisonPreset("1d");
-}
-
-function setComparisonCustomOpen(open) {
-  healthInsightsViewState.comparisonCustomOpen = open;
-  renderNetworkInsights();
-  if (open && healthInsightsViewState.afterAssessmentId
-      && !healthInsightsState.comparisonEndpointPages.before
-      && !healthInsightsState.comparisonEndpointLoading.before) {
-    void requestComparisonEndpointPage("before", 0, {
-      afterAssessmentId: healthInsightsViewState.afterAssessmentId,
-      selectedAssessmentId: healthInsightsViewState.beforeAssessmentId,
-    });
-  }
-}
-
-async function selectComparisonEndpoint(side, assessmentId) {
-  if (!assessmentId) return;
-  healthInsightsState.comparisonPresetRequestVersion += 1;
-  healthInsightsState.comparisonPresetLoading = false;
-  healthInsightsState.comparisonPresetError = "";
-  healthInsightsViewState.comparisonIntent = "custom";
-  healthInsightsViewState.comparisonCustomOpen = true;
-  if (side === "before") {
-    invalidateComparisonEndpointRequests(["before"]);
-  } else {
-    healthInsightsState.comparisonEndpointRevision += 1;
-    invalidateComparisonEndpointRequests();
-  }
-  renderNetworkInsights();
-  if (side === "before") {
-    if (assessmentId === healthInsightsViewState.beforeAssessmentId) return;
-    resetComparisonTableScroll();
-    healthInsightsViewState.comparisonFocusTarget = null;
-    healthInsightsState.comparisonPinnedBefore = null;
-    healthInsightsViewState.beforeAssessmentId = assessmentId;
-    clearEndpointComparison();
-    healthInsightsViewState.comparisonItemOffset = 0;
-    const page = await requestComparisonEndpointPage(
-      "before", healthInsightsViewState.beforeHistoryOffset, {
-        afterAssessmentId: healthInsightsViewState.afterAssessmentId,
-        selectedAssessmentId: assessmentId,
-      },
-    );
-    if (!page) return;
-    await loadComparisonEndpointPair(0);
-    return;
-  }
-  if (assessmentId === healthInsightsViewState.afterAssessmentId) return;
-  resetComparisonTableScroll();
-  healthInsightsViewState.comparisonFocusTarget = null;
-  const beforeId = healthInsightsViewState.beforeAssessmentId;
-  const before = endpointMetadata(beforeId);
-  const after = endpointMetadata(assessmentId);
-  const preserveBefore = Boolean(before?.observedAt && after?.observedAt
-    && Date.parse(before.observedAt) < Date.parse(after.observedAt));
-  const revision = healthInsightsState.comparisonEndpointRevision;
-  healthInsightsViewState.afterAssessmentId = assessmentId;
-  if (healthInsightsState.comparisonEndpointPages.after) {
-    healthInsightsState.comparisonEndpointPages.after = {
-      ...healthInsightsState.comparisonEndpointPages.after,
-      shortcuts: [],
-    };
-  }
-  if (!preserveBefore) {
-    healthInsightsViewState.beforeAssessmentId = null;
-    healthInsightsState.comparisonPinnedBefore = null;
-  }
-  healthInsightsViewState.comparisonItemOffset = 0;
-  clearEndpointComparison();
-  void requestComparisonEndpointPage("after", healthInsightsViewState.afterHistoryOffset, {
-    selectedAssessmentId: assessmentId,
-  });
-  const beforePage = await requestComparisonEndpointPage(
-    "before", 0, {
-      afterAssessmentId: assessmentId,
-      selectedAssessmentId: preserveBefore ? beforeId : null,
-      resolveSelection: !preserveBefore,
-    },
-  );
-  if (revision !== healthInsightsState.comparisonEndpointRevision || !beforePage) return;
-  if (preserveBefore && !beforePage.selected) {
-    healthInsightsState.comparisonEndpointUnavailable = true;
-    healthInsightsViewState.beforeAssessmentId = null;
-    clearEndpointComparison();
-    renderNetworkInsights();
-    return;
-  }
-  if (revision === healthInsightsState.comparisonEndpointRevision) {
-    await loadComparisonEndpointPair(0);
-  }
-}
-
-async function loadComparisonEndpointPage(side, offset) {
-  if (!endpointSelectionEnabled()) return;
-  const currentId = healthInsightsViewState[side === "before" ? "beforeAssessmentId" : "afterAssessmentId"];
-  await requestComparisonEndpointPage(side, offset, { selectedAssessmentId: currentId });
-}
-
-async function loadComparisonItems(offset, focusTarget = null) {
-  resetComparisonTableScroll();
-  healthInsightsViewState.comparisonFocusTarget = focusTarget;
-  if (endpointSelectionEnabled()) return loadComparisonEndpointPair(offset);
-  const comparisonId = healthInsightsViewState.comparisonId;
-  if (comparisonId) await selectComparison(comparisonId, offset);
-}
-
-let comparisonSearchTimer = null;
-
-function loadComparisonFromFirstPage() {
-  healthInsightsViewState.comparisonItemOffset = 0;
-  if (endpointSelectionEnabled()) return loadComparisonEndpointPair(0);
-  const comparisonId = healthInsightsViewState.comparisonId;
-  if (comparisonId) return selectComparison(comparisonId, 0);
-  renderNetworkInsights();
-}
-
-function changeComparisonSearch(value) {
-  const search = String(value).slice(0, 120);
-  if (healthInsightsViewState.comparisonSearch === search) return;
-  healthInsightsViewState.comparisonSearch = search;
-  healthInsightsViewState.comparisonControlFocusTarget = "search";
-  healthInsightsViewState.comparisonItemOffset = 0;
-  resetComparisonTableScroll();
-  clearTimeout(comparisonSearchTimer);
-  comparisonSearchTimer = setTimeout(() => {
-    comparisonSearchTimer = null;
-    void loadComparisonFromFirstPage();
-  }, 250);
-}
-
-function changeComparisonOrder(sort, direction) {
-  if (!["subject", "evidence", "result"].includes(sort)
-      || !["ascending", "descending"].includes(direction)) return;
-  if (healthInsightsViewState.comparisonSort === sort
-      && healthInsightsViewState.comparisonDirection === direction) return;
-  clearTimeout(comparisonSearchTimer);
-  comparisonSearchTimer = null;
-  healthInsightsViewState.comparisonSort = sort;
-  healthInsightsViewState.comparisonDirection = direction;
-  healthInsightsViewState.comparisonControlFocusTarget = "order";
-  resetComparisonTableScroll();
-  return loadComparisonFromFirstPage();
-}
-
-function changeComparisonPageSize(limit) {
-  if (![25, 50, 100].includes(limit)
-      || healthInsightsViewState.comparisonLimit === limit) return;
-  clearTimeout(comparisonSearchTimer);
-  comparisonSearchTimer = null;
-  healthInsightsViewState.comparisonLimit = limit;
-  healthInsightsViewState.comparisonFocusTarget = "page-size";
-  resetComparisonTableScroll();
-  return loadComparisonFromFirstPage();
-}
-
-function changeComparisonFilter(filter, value) {
-  clearTimeout(comparisonSearchTimer);
-  comparisonSearchTimer = null;
-  resetComparisonTableScroll();
-  healthInsightsViewState.comparisonFocusTarget = null;
-  healthInsightsViewState.comparisonControlFocusTarget = filter;
-  if (endpointSelectionEnabled()) {
-    const key = filter === "scope" ? "comparisonScope" : "comparisonResult";
-    if (healthInsightsViewState[key] === value) return;
-    healthInsightsViewState[key] = value;
-    healthInsightsViewState.comparisonItemOffset = 0;
-    return loadComparisonEndpointPair(0);
-  }
-  healthComparisonDetailController.changeFilter(filter, value);
-}
-
-function selectComparison(comparisonId, offset = 0) {
-  if (comparisonId && !healthInsightsState.assessment) return;
-  if (comparisonId !== healthInsightsViewState.comparisonId) resetComparisonTableScroll();
-  healthInsightsViewState.comparisonId = comparisonId;
-  healthInsightsViewState.comparisonItemOffset = offset;
-  return healthComparisonDetailController.select(comparisonId, offset);
-}
-
-function resetHealthAssessmentHistory() {
-  healthAssessmentHistoryState.requestVersion += 1;
-  Object.assign(healthAssessmentHistoryState, {
-    mode: "latest",
-    pinnedAssessmentId: null,
-    networkId: null,
-    page: null,
-    navigation: null,
-    offset: 0,
-    loading: false,
-    pageLoading: false,
-    error: "",
-    targetError: "",
-    unsupported: false,
-    chooserOpen: false,
-    announceSelection: false,
-  });
-}
-
-function selectHealthAssessment(assessmentId) {
-  if (typeof assessmentId !== "string" || !assessmentId) return;
-  if (healthAssessmentHistoryState.mode === "pinned"
-      && healthAssessmentHistoryState.pinnedAssessmentId === assessmentId) return;
-  healthAssessmentHistoryState.mode = "pinned";
-  healthAssessmentHistoryState.pinnedAssessmentId = assessmentId;
-  healthAssessmentHistoryState.page = null;
-  healthAssessmentHistoryState.navigation = null;
-  healthAssessmentHistoryState.error = "";
-  healthAssessmentHistoryState.targetError = "";
-  healthAssessmentHistoryState.unsupported = false;
-  healthAssessmentHistoryState.announceSelection = true;
-  void refreshHealthAssessment();
-}
-
-function followLatestHealthAssessment() {
-  healthAssessmentHistoryState.mode = "latest";
-  healthAssessmentHistoryState.pinnedAssessmentId = null;
-  healthAssessmentHistoryState.page = null;
-  healthAssessmentHistoryState.navigation = null;
-  healthAssessmentHistoryState.offset = 0;
-  healthAssessmentHistoryState.chooserOpen = false;
-  healthAssessmentHistoryState.error = "";
-  healthAssessmentHistoryState.targetError = "";
-  healthAssessmentHistoryState.unsupported = false;
-  healthAssessmentHistoryState.announceSelection = true;
-  void refreshHealthAssessment();
-}
-
-function retryHealthAssessmentHistory() {
-  void loadHealthAssessmentHistoryPage(0, {
-    selectedAssessmentId: healthInsightsState.assessment?.assessmentId ?? null,
-    preserveTargetError: true,
-    announce: true,
-  });
-}
-
-async function loadHealthAssessmentHistoryPage(offset, options = {}) {
-  const assessment = healthInsightsState.assessment;
-  const networkId = options.networkId ?? assessment?.networkId
-    ?? healthAssessmentHistoryState.networkId;
-  const datasetId = options.datasetId ?? assessment?.datasetId
-    ?? healthInsightsState.datasetId;
-  const selectedAssessmentId = Object.hasOwn(options, "selectedAssessmentId")
-    ? options.selectedAssessmentId
-    : healthAssessmentHistoryState.mode === "pinned"
-      ? healthAssessmentHistoryState.pinnedAssessmentId
-      : assessment?.assessmentId ?? null;
-  const assessmentRequestVersion = healthInsightsState.assessmentRequestVersion;
-  const mode = healthAssessmentHistoryState.mode;
-  const pinnedAssessmentId = healthAssessmentHistoryState.pinnedAssessmentId;
-  if (!networkId || !datasetId) return;
-  if (healthInsightsState.capabilities?.comparisonEndpointSelection !== 1) {
-    healthAssessmentHistoryState.page = null;
-    healthAssessmentHistoryState.navigation = null;
-    healthAssessmentHistoryState.unsupported = true;
-    healthAssessmentHistoryState.pageLoading = false;
-    healthAssessmentHistoryState.error = "";
-    renderNetworkInsights();
-    return;
-  }
-
-  const requestVersion = ++healthAssessmentHistoryState.requestVersion;
-  const isCurrent = () => requestVersion === healthAssessmentHistoryState.requestVersion
-    && assessmentRequestVersion === healthInsightsState.assessmentRequestVersion
-    && healthAssessmentHistoryState.mode === mode
-    && healthAssessmentHistoryState.pinnedAssessmentId === pinnedAssessmentId
-    && currentDataset?.entry?.value === datasetId
-    && (!selectedAssessmentId
-      || healthInsightsState.assessment?.assessmentId === selectedAssessmentId);
-  healthAssessmentHistoryState.offset = offset;
-  healthAssessmentHistoryState.pageLoading = true;
-  healthAssessmentHistoryState.error = "";
-  if (!options.preserveTargetError) healthAssessmentHistoryState.targetError = "";
-  if (options.announce) announceHealthInsight("Loading retained assessment runs.");
-  renderNetworkInsights();
-  try {
-    const page = await fetchHealthComparisonEndpoints(
-      networkId, datasetId, "after", offset, undefined,
-      { selectedAssessmentId: selectedAssessmentId || undefined },
-    );
-    if (!isCurrent()) return;
-    const query = {
-      networkId,
-      datasetId,
-      side: "after",
-      afterAssessmentId: null,
-      selectedAssessmentId,
-      comparisonVersion: healthInsightsState.capabilities?.comparisonVersion,
-      comparisonPolicyDigest: healthInsightsState.capabilities?.comparisonPolicyDigest,
-      offset,
-    };
-    if (!isHealthComparisonEndpointPageForQuery(page, query)) {
-      throw new Error("Invalid retained assessment page.");
-    }
-    if (options.selectOldest) {
-      const lastOffset = Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit);
-      if (offset === 0 && lastOffset > 0) {
-        await loadHealthAssessmentHistoryPage(lastOffset, options);
-        return;
-      }
-      if (offset !== lastOffset || page.items.length === 0) {
-        throw new Error("Oldest retained run is unavailable; history may have changed. Retry the run list.");
-      }
-      selectHealthAssessment(page.items.at(-1).assessmentId);
-      return;
-    }
-    healthAssessmentHistoryState.page = page;
-    healthAssessmentHistoryState.navigation = page.navigation ?? null;
-    healthAssessmentHistoryState.networkId = networkId;
-    healthAssessmentHistoryState.unsupported = false;
-    if (page.items.length === 0 && page.total > 0) {
-      announceHealthInsight("No retained runs are available on this page.");
-    } else if (options.announce) {
-      const first = page.total === 0 ? 0 : offset + 1;
-      const last = Math.min(page.total, offset + page.items.length);
-      announceHealthInsight(
-        page.total === 0
-          ? "No retained assessment runs are available."
-          : `Retained assessment runs ${first} through ${last} loaded.`,
-      );
-    }
-  } catch (error) {
-    if (!isCurrent()) return;
-    if (selectedAssessmentId && error.status === 404) {
-      const unavailable = "Selected assessment is no longer retained.";
-      healthAssessmentHistoryState.targetError = unavailable;
-      announceHealthInsight(unavailable);
-      healthAssessmentHistoryState.page = null;
-      healthAssessmentHistoryState.navigation = null;
-      if (healthAssessmentHistoryState.mode === "pinned"
-          && healthAssessmentHistoryState.pinnedAssessmentId === selectedAssessmentId) {
-        healthInsightsState.assessment = null;
-        healthInsightsState.error = unavailable;
-        healthInsightsState.device = null;
-        healthInsightsState.roster = null;
-        healthInsightsState.rosterDetail = null;
-        healthInsightsState.deviceRequestVersion += 1;
-        healthRosterViewState.requestVersion += 1;
-        healthRosterViewState.detailVersion += 1;
-        if (currentDataset?.entry?.value === datasetId) currentDataset.healthAssessment = null;
-        applyHealthAssessmentPresentation(null);
-      }
-      void loadHealthAssessmentHistoryPage(0, {
-        networkId,
-        datasetId,
-        selectedAssessmentId: null,
-        preserveTargetError: true,
-      });
-    } else {
-      healthAssessmentHistoryState.error = `Retained run list unavailable: ${error.message}`;
-      announceHealthInsight(healthAssessmentHistoryState.error);
-    }
-  } finally {
-    if (requestVersion === healthAssessmentHistoryState.requestVersion) {
-      healthAssessmentHistoryState.pageLoading = false;
-      renderNetworkInsights();
-    }
-  }
-}
-
-function resetHealthInsightsForDatasetChange() {
-  findingRosterActionEligibility.clear();
-  findingRosterActionPending.clear();
-  clearRosterMutationRefreshStatus();
-  healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;
-  resetHealthAssessmentHistory();
-  healthInsightsState.assessment = null;
-  healthInsightsViewState.assessmentId = null;
-  resetHealthFindingState();
-  resetHealthComparisonState();
-  healthInsightsState.capabilities = null;
-  healthNavigationContext = null;
-  document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-  findingDeviceReturnContext = null;
-  resetHealthRosterViewState();
-  healthInsightsState.rosterDetail = null;
-  contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-  setContextDetailsMode("device");
-}
-
-function resetHealthInsightsForNetworkChange() {
-  clearRosterMutationRefreshStatus();
-  healthInsightsTab = HEALTH_INSIGHTS_TABS[0].id;
-  resetHealthAssessmentHistory();
-  resetHealthFindingState();
-  resetHealthComparisonState();
-  healthInsightsState.capabilities = null;
-  healthNavigationContext = null;
-  document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-  findingDeviceReturnContext = null;
-  resetHealthRosterViewState();
-  healthInsightsState.rosterDetail = null;
-  contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-  setContextDetailsMode("device");
-  contextDetailsController.setCollapsed(true);
-}
-
-async function refreshHealthAssessment({ refreshRoster = true } = {}) {
-  const requestVersion = ++healthInsightsState.assessmentRequestVersion;
-  const dataset = currentDataset;
-  const entry = currentDataset?.entry;
-  const datasetId = entry?.value;
-  const isCurrent = () => requestVersion === healthInsightsState.assessmentRequestVersion
-    && currentDataset === dataset
-    && currentDataset?.entry?.value === datasetId;
-  const previousAssessmentId = healthInsightsState.assessment?.assessmentId;
-  const previousNetworkId = healthInsightsState.assessment?.networkId;
-  const datasetChanged = healthInsightsState.datasetId !== entry?.value;
-  if (datasetChanged) resetHealthInsightsForDatasetChange();
-  const announceSelection = healthAssessmentHistoryState.announceSelection;
-  healthAssessmentHistoryState.announceSelection = false;
-  const requestedAssessmentId = healthAssessmentHistoryState.mode === "pinned"
-    ? healthAssessmentHistoryState.pinnedAssessmentId
-    : null;
-  const requestedNetworkId = requestedAssessmentId
-    ? healthAssessmentHistoryState.networkId
-    : null;
-  healthInsightsState.datasetId = entry?.value ?? null;
-  healthInsightsState.error = "";
-  healthInsightsState.supportError = "";
-  healthInsightsState.assessment = null;
-  healthInsightsState.device = null;
-  healthInsightsState.deviceError = "";
-  healthInsightsState.roster = null;
-  healthInsightsState.rosterDetail = null;
-  healthInsightsState.deviceRequestVersion += 1;
-  healthInsightsState.rosterError = "";
-  healthRosterViewState.requestVersion += 1;
-  healthRosterViewState.detailVersion += 1;
-  healthInsightsViewState.selectedGroupId = null;
-  healthInsightsViewState.selectedFindingId = null;
-  healthInsightsViewState.selectedEndpointId = null;
-  healthInsightsViewState.detailsOpen = false;
-  healthInsightsViewState.tableScrollTop = 0;
-  findingDeviceReturnContext = null;
-  document.getElementById("btn-back-to-health-finding")?.setAttribute("hidden", "");
-  document.getElementById("btn-health-return")?.setAttribute("hidden", "");
-  contextDetailsState.finding = { assessmentId: null, groupId: null, findingId: null };
-  setContextDetailsMode("device");
-  contextDetailsController.setCollapsed(true);
-  healthAssessmentHistoryState.loading = true;
-  healthAssessmentHistoryState.pageLoading = false;
-  healthAssessmentHistoryState.requestVersion += 1;
-  healthAssessmentHistoryState.page = null;
-  healthAssessmentHistoryState.navigation = null;
-  healthAssessmentHistoryState.error = "";
-  healthAssessmentHistoryState.targetError = "";
-  healthAssessmentHistoryState.unsupported = false;
-  if (requestedNetworkId) healthAssessmentHistoryState.networkId = requestedNetworkId;
-  if (currentDataset) currentDataset.healthAssessment = null;
-  if (currentView === "insights") {
-    announceHealthInsight(requestedAssessmentId
-      ? "Loading the selected retained assessment."
-      : "Loading the latest health assessment.");
-  }
-  document.getElementById("device-details").classList.remove("roster-selected");
-  applyHealthAssessmentPresentation(null);
-  if (entry?.healthEligible !== true) {
-    healthInsightsState.loading = false;
-    healthAssessmentHistoryState.loading = false;
-    renderHealthStatusSummary();
-    renderNetworkInsights();
-    updateHealthPresentationControls();
-    return;
-  }
-
+async function refreshHealth({ refreshRoster = true } = {}) {
+  const requestVersion = ++healthInsightsState.requestVersion;
+  const isCurrent = () => requestVersion === healthInsightsState.requestVersion;
+  const requestedCheckId = healthInsightsState.pinnedCheckId;
+  const previousCheckId = currentCheckId();
   healthInsightsState.loading = true;
+  healthInsightsState.error = "";
   renderHealthStatusSummary();
   renderNetworkInsights();
   try {
-    const assessment = await fetchHealthAssessment(
-      entry.value,
-      undefined,
-      requestedAssessmentId
-        ? { networkId: requestedNetworkId, assessmentId: requestedAssessmentId }
-        : {},
+    const result = await fetchNetworkHealth(
+      requestedCheckId ? healthInsightsState.networkId : null, requestedCheckId,
     );
     if (!isCurrent()) return;
-    if (requestedAssessmentId && (
-      assessment.assessmentId !== requestedAssessmentId
-      || assessment.networkId !== requestedNetworkId
-    )) {
-      throw new Error("Selected assessment is no longer retained.");
-    }
-    const networkChanged = Boolean(previousNetworkId && previousNetworkId !== assessment.networkId);
-    if (networkChanged) resetHealthInsightsForNetworkChange();
-    healthInsightsState.assessment = assessment;
-    healthAssessmentHistoryState.networkId = assessment.networkId;
-    if (announceSelection) {
-      announceHealthInsight(requestedAssessmentId
-        ? `Pinned retained assessment ${assessment.assessmentId}.`
-        : "Following the latest retained assessment.");
-    } else if (previousAssessmentId && previousAssessmentId !== assessment.assessmentId) {
-      announceHealthInsight("Following a newer latest assessment.");
-    }
-    if (previousAssessmentId !== assessment.assessmentId) {
-      findingRosterActionEligibility.clear();
-      findingRosterActionPending.clear();
-      healthInsightsState.rosterDetail = null;
-      healthRosterViewState.assessmentId = assessment.assessmentId;
-      healthRosterViewState.selectedDeviceId = null;
+    const checkId = result.check?.checkId ?? null;
+    const [changes, checks, capabilities] = checkId ? await Promise.allSettled([
+      fetchHealthChanges(result.networkId, checkId), fetchHealthChecks(result.networkId),
+      healthInsightsState.capabilities ?? fetchHealthCapabilities(),
+    ]) : [];
+    if (!isCurrent()) return;
+    healthInsightsState.networkId = result.networkId;
+    healthInsightsState.result = result;
+    healthInsightsState.changes = changes?.value ?? null;
+    healthInsightsState.changesError = changes?.reason?.message ?? "";
+    healthInsightsState.checks = checks?.value?.checks ?? (result.check ? [result.check] : []);
+    healthInsightsState.capabilities = capabilities?.value ?? null;
+    if (previousCheckId !== checkId) {
+      if (healthRosterViewState.selectedDeviceId) contextDetailsController.setCollapsed(true);
+      clearRosterSelection();
       healthRosterViewState.offset = 0;
       healthRosterViewState.tableScrollTop = 0;
-    }
-    if (healthInsightsTab === "roster" && healthInsightsState.rosterDetail) {
-      document.getElementById("device-details").classList.add("roster-selected");
-    }
-    if (refreshRoster) void loadRosterPage(healthRosterViewState.offset);
-    Object.assign(
-      healthInsightsViewState,
-      reconcileHealthInsightsSelection(healthInsightsViewState, assessment),
-    );
-    if (currentDataset?.entry?.value === assessment.datasetId) {
-      currentDataset.healthAssessment = assessment;
+      if (previousCheckId && checkId) {
+        announceHealthInsight(`Showing the check from ${formatCheckTime(result.check.collectedAt)}.`);
+      }
     }
     enableHealthColoringOnFirstInsightsVisit();
-    applyHealthAssessmentPresentation(assessment);
-    lastRenderedDatasetByView.delete("table");
-    if (currentView === "table") renderCurrentView({ force: true });
-    try {
-      const support = await fetchHealthSupport(assessment.networkId);
-      if (!isCurrent()) return;
-      healthInsightsState.capabilities = support.capabilities;
-      healthInsightsState.supportError = "";
-      healthInsightsState.observations = support.observations;
-      if (support.capabilities?.comparisonEndpointSelection === 1) {
-        await loadHealthAssessmentHistoryPage(
-          healthAssessmentHistoryState.offset,
-          { selectedAssessmentId: assessment.assessmentId },
-        );
-        if (!isCurrent()) return;
-      } else {
-        healthAssessmentHistoryState.unsupported = true;
-        healthAssessmentHistoryState.page = null;
-        healthAssessmentHistoryState.navigation = null;
-      }
-      if (healthInsightsState.rosterDetail) {
-        renderRosterDetailPanel(
-          healthInsightsState.rosterDetail, healthInsightsState.rosterDetailPresence,
-        );
-      }
-      if (support.capabilities?.comparisonReadModel === 1 && healthInsightsTab === "comparison") {
-        if (support.capabilities.comparisonEndpointSelection === 1) {
-          if (healthInsightsViewState.comparisonIntent !== "custom") {
-            await selectComparisonPreset(
-              healthInsightsViewState.comparisonIntent,
-              { preserveOffset: true, preserveDisclosure: true },
-            );
-            if (!isCurrent()) return;
-          } else if (healthInsightsState.comparisonEndpointDefaultsPending
-              && !healthInsightsState.comparisonEndpointUnavailable) {
-            await initializeComparisonEndpoints();
-            if (!isCurrent()) return;
-          } else if (!healthInsightsState.comparisonEndpointUnavailable) {
-            const endpointRevision = ++healthInsightsState.comparisonEndpointRevision;
-            const [afterPage, beforePage] = await Promise.all([
-              requestComparisonEndpointPage("after", healthInsightsViewState.afterHistoryOffset, {
-                selectedAssessmentId: healthInsightsViewState.afterAssessmentId,
-              }),
-              healthInsightsViewState.afterAssessmentId
-                ? requestComparisonEndpointPage("before", healthInsightsViewState.beforeHistoryOffset, {
-                  afterAssessmentId: healthInsightsViewState.afterAssessmentId,
-                  selectedAssessmentId: healthInsightsViewState.beforeAssessmentId,
-                })
-                : Promise.resolve(null),
-            ]);
-            if (!isCurrent()) return;
-            if (afterPage && (beforePage || !healthInsightsViewState.beforeAssessmentId)
-                && endpointRevision === healthInsightsState.comparisonEndpointRevision
-                && !healthInsightsState.comparisonEndpointUnavailable) {
-              await loadComparisonEndpointPair(healthInsightsViewState.comparisonItemOffset);
-              if (!isCurrent()) return;
-            }
-          }
-        } else {
-          await loadComparisonPage(healthInsightsViewState.comparisonOffset);
-          if (!isCurrent()) return;
-        }
-      }
-    } catch (error) {
-      if (!isCurrent()) return;
-      healthInsightsState.supportError = error.message;
-      healthAssessmentHistoryState.error =
-        `Retained run history unavailable: ${error.message}`;
-      announceHealthInsight(healthAssessmentHistoryState.error);
-      console.warn("Health history metadata is unavailable:", error);
-    }
+    if (checkId && refreshRoster) void loadRosterPage(healthRosterViewState.offset);
+    void refreshSelectedDeviceHealth(deviceInsightsState.record);
   } catch (error) {
     if (!isCurrent()) return;
-    const selectedUnavailable = Boolean(requestedAssessmentId && error.status === 404);
-    healthInsightsState.error = selectedUnavailable
-      ? "Selected assessment is no longer retained."
-      : error.message;
-    if (currentView === "insights") announceHealthInsight(healthInsightsState.error);
-    if (selectedUnavailable) {
-      healthAssessmentHistoryState.targetError = healthInsightsState.error;
-      healthAssessmentHistoryState.page = null;
-      healthAssessmentHistoryState.navigation = null;
-      void loadHealthAssessmentHistoryPage(0, {
-        networkId: requestedNetworkId,
-        datasetId: entry.value,
-        selectedAssessmentId: null,
-        preserveTargetError: true,
-      });
-    } else if (requestedAssessmentId && error.message === "Selected assessment is no longer retained.") {
-      healthAssessmentHistoryState.targetError = error.message;
-    } else {
-      healthAssessmentHistoryState.targetError = healthInsightsState.error;
+    if (requestedCheckId && error.status === 404) {
+      healthInsightsState.pinnedCheckId = null;
+      announceHealthInsight("That check is no longer stored. Showing the newest one.");
+      void refreshHealth();
+      return;
+    }
+    // A missing database is the normal state before the first check.
+    const noStore = error.status === 503 && error.message === "Health store is not available";
+    healthInsightsState.error = noStore ? "" : error.message;
+    if (noStore || !previousCheckId) {
+      Object.assign(healthInsightsState, { result: null, changes: null, changesError: "", checks: [], roster: null });
     }
   } finally {
     if (isCurrent()) {
-      const resetComparisonDuringRefresh = healthInsightsState.comparisonResetPendingRefresh;
-      healthInsightsState.comparisonResetPendingRefresh = false;
       healthInsightsState.loading = false;
-      healthAssessmentHistoryState.loading = false;
+      applyHealthPresentation();
+      if (currentView === "table" && currentDataset && healthTableColumnsEnabled) {
+        applyTableFilters({ preserveSelection: true });
+      }
       renderHealthStatusSummary();
       renderNetworkInsights();
-      updateHealthPresentationControls();
-      updateHealthRefreshControls();
-      if (resetComparisonDuringRefresh && healthInsightsTab === "comparison") {
-        ensureHealthComparisonLoaded();
-      }
+      updateHealthProcessControls();
     }
   }
 }
 
-function invalidateHealthRefresh() {
-  healthInsightsState.refreshVersion += 1;
-  healthInsightsState.refreshJobId = null;
-  healthInsightsState.refreshStatus = "";
-  healthInsightsState.refreshDetail = "";
-  healthInsightsState.refreshOutcome = null;
-  healthInsightsState.refreshedAt = null;
-  updateHealthRefreshControls();
+function selectHealthNight(checkId) {
+  healthInsightsState.pinnedCheckId = checkId || null;
+  setHealthItemReturn(null);
+  void refreshHealth();
 }
 
-async function runHealthRefresh() {
-  const datasetId = currentDataset?.entry?.value;
-  if (!datasetId || currentDataset?.entry?.healthEligible !== true) return;
+async function runHealthProcessing() {
   const version = ++healthInsightsState.refreshVersion;
+  const isCurrent = () => version === healthInsightsState.refreshVersion;
+  const show = (status, detail = "") => {
+    healthInsightsState.refreshStatus = status;
+    healthInsightsState.refreshDetail = detail;
+    renderHealthStatusSummary();
+    publishHealthInsightsStatus();
+    updateHealthProcessControls();
+  };
   healthInsightsState.refreshJobId = null;
-  healthInsightsState.refreshStatus = "running";
-  healthInsightsState.refreshDetail = "";
-  healthInsightsState.refreshOutcome = null;
-  healthInsightsState.error = "";
-  applyHealthAssessmentPresentation(null);
-  renderHealthStatusSummary();
-  renderNetworkInsights();
-  updateHealthRefreshControls();
-  let processingCompleted = false;
+  show("running");
   try {
-    const started = await startHealthProcessing(datasetId);
-    if (version !== healthInsightsState.refreshVersion || currentDataset?.entry?.value !== datasetId) return;
-    healthInsightsState.refreshJobId = started.job_id;
-    recordActivity({
-      category: "job",
-      phase: "started",
-      message: "Health processing job started",
-      jobId: started.job_id,
-      metadata: { dataset: datasetId, status: started.status },
+    let job = await startHealthProcessing();
+    if (!isCurrent()) return;
+    const jobId = job.job_id;
+    healthInsightsState.refreshJobId = jobId;
+    updateHealthProcessControls();
+    const record = (phase, message) => recordActivity({
+      category: "job", phase, message, jobId, metadata: { status: job.status },
     });
-    let status = started;
-    let lastStatus = started.status;
-    while (["running", "cancelling"].includes(status.status)) {
+    record("started", "Health processing job started");
+    while (["running", "cancelling"].includes(job.status)) {
       await new Promise((resolve) => setTimeout(resolve, 500));
-      status = await fetchHealthJob(started.job_id);
-      if (version !== healthInsightsState.refreshVersion || currentDataset?.entry?.value !== datasetId) return;
-      if (status.status !== lastStatus) {
-        lastStatus = status.status;
-        recordActivity({
-          category: "job",
-          phase: "changed",
-          message: "Health processing job status changed",
-          jobId: started.job_id,
-          metadata: { dataset: datasetId, status: status.status },
-        });
-      }
-      healthInsightsState.refreshStatus = status.status;
-      renderNetworkInsights();
-      updateHealthRefreshControls();
+      const previous = job.status;
+      job = await fetchHealthJob(jobId);
+      if (!isCurrent()) return;
+      if (job.status !== previous) record("changed", "Health processing job status changed");
     }
-    if (status.status === "done") {
-      processingCompleted = true;
-      await refreshHealthAssessment();
-      if (version !== healthInsightsState.refreshVersion || currentDataset?.entry?.value !== datasetId) return;
-      if (healthInsightsState.error) {
-        healthInsightsState.refreshStatus = "error";
-        healthInsightsState.refreshDetail = `Health processing completed, but assessment refresh failed: ${healthInsightsState.error}`;
-      } else {
-        healthInsightsState.refreshStatus = "completed";
-        healthInsightsState.refreshOutcome = status.result?.assessmentCreated === true;
-        healthInsightsState.refreshedAt = new Date().toISOString();
-      }
+    if (job.status !== "done") {
+      show(job.status === "cancelled" ? "cancelled" : "error", job.detail || "Processing failed.");
+      return;
+    }
+    healthInsightsState.pinnedCheckId = null;
+    await refreshHealth();
+    if (!isCurrent()) return;
+    if (healthInsightsState.error) {
+      show("error", `The files were processed, but health could not be read: ${healthInsightsState.error}`);
     } else {
-      healthInsightsState.refreshStatus = status.status === "cancelled" ? "cancelled" : "error";
-      healthInsightsState.refreshDetail = status.detail || "Health processing failed.";
+      show("completed", job.result?.created === true ? "Stored a new check."
+        : "These files were already stored; nothing changed.");
     }
   } catch (error) {
-    if (version !== healthInsightsState.refreshVersion || currentDataset?.entry?.value !== datasetId) return;
-    healthInsightsState.refreshStatus = processingCompleted || (!healthInsightsState.refreshJobId && [400, 409].includes(error.status))
-      ? "error" : "unconfirmed";
-    healthInsightsState.refreshDetail = processingCompleted
-      ? `Health processing completed, but assessment refresh failed: ${error.message}`
-      : healthInsightsState.refreshJobId
-        ? `Health job status is unconfirmed; check Pending Jobs. ${error.message}`
-        : [400, 409].includes(error.status)
-          ? `Health submission rejected. ${error.message}`
-          : `Health submission outcome is unconfirmed; check Pending Jobs before retrying. ${error.message}`;
-  } finally {
-    if (version === healthInsightsState.refreshVersion && currentDataset?.entry?.value === datasetId) {
-      applyHealthAssessmentPresentation(getCurrentHealthAssessment());
-      renderHealthStatusSummary();
-      renderNetworkInsights();
-      updateHealthPresentationControls();
-      updateHealthRefreshControls();
-    }
+    if (!isCurrent()) return;
+    const rejected = !healthInsightsState.refreshJobId && error.status !== undefined;
+    show(rejected ? "error" : "unconfirmed", rejected
+      ? error.status === 409 ? "The nightly run is active. Try again after it." : error.message
+      : `The outcome is unconfirmed; check Pending Jobs. ${error.message}`);
   }
 }
 
-async function cancelHealthRefresh() {
+async function cancelHealthProcessing() {
   if (!healthInsightsState.refreshJobId) return;
   healthInsightsState.refreshStatus = "cancelling";
-  renderNetworkInsights();
-  updateHealthRefreshControls();
+  updateHealthProcessControls();
   try {
     await cancelHealthJob(healthInsightsState.refreshJobId);
   } catch (error) {
     healthInsightsState.refreshStatus = "unconfirmed";
-    healthInsightsState.refreshDetail = `Cancellation request unconfirmed; check Pending Jobs. ${error.message}`;
-    renderNetworkInsights();
-    updateHealthRefreshControls();
-  }
-}
-
-document.getElementById("health-view-filter")?.addEventListener("change", (event) => {
-  healthInsightsViewState.view = event.target.value;
-  healthInsightsViewState.filters.status = "all";
-  document.getElementById("health-status-filter").value = "all";
-  renderNetworkInsights();
-});
-function ensureHealthComparisonLoaded() {
-  if (healthInsightsState.loading || !healthInsightsState.assessment
-      || healthInsightsState.supportError
-      || healthInsightsState.capabilities?.comparisonReadModel !== 1) return;
-  if (endpointSelectionEnabled()) {
-    if (healthInsightsState.comparisonPresetLoading
-        || healthInsightsState.comparisonEndpointPairLoading
-        || Object.values(healthInsightsState.comparisonEndpointLoading).some(Boolean)) return;
-    if (healthInsightsState.comparisonEndpointDefaultsPending) {
-      void initializeComparisonEndpoints();
-    } else if (!healthInsightsState.comparisonEndpointPages.after) {
-      void requestComparisonEndpointPage("after", 0, {
-        selectedAssessmentId: healthInsightsViewState.afterAssessmentId,
-      });
-    }
-  } else if (!healthInsightsState.comparisonPage && !healthInsightsState.comparisonListLoading) {
-    void loadComparisonPage(0);
+    healthInsightsState.refreshDetail = `Cancellation is unconfirmed; check Pending Jobs. ${error.message}`;
+    updateHealthProcessControls();
   }
 }
 
 function activateHealthTab(tab, focusDestination = "tab") {
   if (!HEALTH_INSIGHTS_TABS.some(({ id }) => id === tab)) return;
   if (healthInsightsTab !== tab) rosterNavigationGeneration += 1;
-  if (healthInsightsTab === "findings"
-      && isVisibleHealthControl(document.getElementById("health-finding-table-wrap"))) {
-    healthInsightsViewState.tableScrollTop =
-      document.getElementById("health-finding-table-wrap")?.scrollTop ?? 0;
-    healthInsightsViewState.tableScrollLeft =
-      document.getElementById("health-finding-table-wrap")?.scrollLeft ?? 0;
-  }
-  if (healthInsightsTab === "comparison") {
-    healthInsightsViewState.comparisonTableScrollTop =
-      document.querySelector(".health-comparison-table-wrap")?.scrollTop ?? 0;
-    healthInsightsViewState.comparisonTableScrollLeft =
-      document.querySelector(".health-comparison-table-wrap")?.scrollLeft ?? 0;
-  }
-  if (healthInsightsTab === "roster") {
-    healthRosterViewState.tableScrollTop = document.querySelector(".health-roster-table-wrap")?.scrollTop ?? 0;
-    healthRosterViewState.tableScrollLeft = document.querySelector(".health-roster-table-wrap")?.scrollLeft ?? 0;
-  }
-  const tabChanged = healthInsightsTab !== tab;
+  saveRosterScroll();
   healthInsightsTab = tab;
-  if (tab !== "roster") document.getElementById("device-details").classList.remove("roster-selected");
-  if (tab === "findings" && healthInsightsViewState.detailsOpen && healthInsightsViewState.selectedGroupId) {
-    renderSelectedHealthFinding();
-  } else if (tab === "roster" && healthInsightsState.rosterDetail) {
-    document.getElementById("device-details").classList.add("roster-selected");
-    setContextDetailsMode("device");
-    contextDetailsController.setCollapsed(false);
-  } else {
-    setContextDetailsMode("device");
-    contextDetailsController.setCollapsed(true);
-  }
+  const showRosterDevice = tab === "roster" && healthInsightsState.rosterDetail !== null;
+  document.getElementById("device-details").classList.toggle("roster-selected", showRosterDevice);
+  contextDetailsController.setCollapsed(!showRosterDevice);
   renderNetworkInsights();
   const focusTarget = document.getElementById(focusDestination === "selector"
     ? "health-insights-subview-select" : `health-tab-${tab}`);
   if (isVisibleHealthControl(focusTarget)) focusTarget.focus({ preventScroll: true });
-  if (tab === "comparison" && tabChanged) ensureHealthComparisonLoaded();
-  if (tab === "roster" && tabChanged && !healthInsightsState.roster
-      && !healthInsightsState.rosterLoading && healthInsightsState.assessment) {
-    void loadRosterPage(healthRosterViewState.offset);
-  }
 }
 
 document.getElementById("health-insights-subview-select")?.addEventListener("change", (event) => {
+  setHealthItemReturn(null);
   activateHealthTab(event.target.value, "selector");
 });
 
-for (const { id, buttonId } of HEALTH_INSIGHTS_TABS) {
-  const button = document.getElementById(buttonId);
-  button?.addEventListener("click", () => activateHealthTab(id));
+for (const { id } of HEALTH_INSIGHTS_TABS) {
+  const button = document.getElementById(`health-tab-${id}`);
+  const choose = (tab) => {
+    setHealthItemReturn(null);
+    activateHealthTab(tab);
+  };
+  button?.addEventListener("click", () => choose(id));
   button?.addEventListener("keydown", (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
@@ -6373,7 +4288,7 @@ for (const { id, buttonId } of HEALTH_INSIGHTS_TABS) {
       : event.key === "End" ? HEALTH_INSIGHTS_TABS.length - 1
         : (activeIndex + (event.key === "ArrowRight" ? 1 : -1) + HEALTH_INSIGHTS_TABS.length)
           % HEALTH_INSIGHTS_TABS.length;
-    activateHealthTab(HEALTH_INSIGHTS_TABS[targetIndex].id);
+    choose(HEALTH_INSIGHTS_TABS[targetIndex].id);
   });
 }
 let rosterSearchTimer;
@@ -6392,40 +4307,17 @@ for (const [id, key] of [["health-roster-presence", "presence"],
     applyRosterFilter();
   });
 }
-[
-  ["health-status-filter", "status"],
-  ["health-scope-filter", "scope"],
-  ["health-evidence-filter", "evidenceKind"],
-].forEach(([id, key]) => document.getElementById(id)?.addEventListener("change", (event) => {
-  healthInsightsViewState.filters[key] = event.target.value;
-  renderNetworkInsights();
-}));
-document.getElementById("health-findings-sort")?.addEventListener("change", (event) => {
-  healthInsightsViewState.sort = { column: event.target.value, direction: "ascending" };
-  healthInsightsViewState.sortWasChanged = true;
-  renderNetworkInsights();
+document.getElementById("health-night")?.addEventListener("change", (event) => {
+  selectHealthNight(event.target.value);
 });
 document.getElementById("btn-health-return")?.addEventListener("click", restoreHealthNavigationContext);
-document.addEventListener("scroll", (event) => {
-  if (currentView !== "insights"
-      || !event.target?.matches?.(".health-comparison-table-wrap")) return;
-  healthInsightsViewState.comparisonTableScrollTop = event.target.scrollTop;
-}, true);
-document.getElementById("btn-health-finding-close")?.addEventListener("click", () => {
-  closeHealthFindingDetails();
-});
-document.getElementById("btn-back-to-health-finding")?.addEventListener("click", returnToHealthFinding);
-document.getElementById("btn-health-reset")?.addEventListener("click", resetHealthFindings);
-document.getElementById("btn-health-comparison-reset")?.addEventListener("click", resetHealthComparison);
+document.getElementById("btn-back-to-health-item")?.addEventListener("click", returnToHealthItem);
 document.getElementById("btn-health-roster-reset")?.addEventListener("click", resetHealthRoster);
-document.getElementById("btn-health-export")?.addEventListener("click", () => {
-  exportHealthAssessment(healthInsightsState.assessment);
+document.getElementById("btn-health-process")?.addEventListener("click", () => {
+  void runHealthProcessing();
 });
-document.getElementById("btn-health-refresh")?.addEventListener("click", () => {
-  void runHealthRefresh();
-});
-document.getElementById("btn-health-refresh-cancel")?.addEventListener("click", () => {
-  void cancelHealthRefresh();
+document.getElementById("btn-health-process-cancel")?.addEventListener("click", () => {
+  void cancelHealthProcessing();
 });
 document.getElementById("health-roster-action-form")?.addEventListener("submit", (event) => {
   void submitRosterAction(event);
@@ -6462,7 +4354,6 @@ const DEVICE_DETAILS_PANEL_TABS = [
 ];
 
 function setActiveDeviceDetailsPanel(activePanelId) {
-  contextDetailsState.device.activePanelId = activePanelId;
   DEVICE_DETAILS_PANEL_TABS.forEach(({ buttonId, panelId }) => {
     const buttonEl = document.getElementById(buttonId);
     const panelEl = document.getElementById(panelId);
@@ -6774,6 +4665,8 @@ contextDetailsController = initContextDetailsPanel({
   toggleButton: document.getElementById("btn-details-panel-toggle"),
   onVisibilityChanged: handleDetailsPanelVisibilityChanged,
 });
+// Health covers the whole network, so it does not wait for a dataset.
+void refreshHealth();
 
 function closeDeviceDetailsPanel({ restoreFocus = false } = {}) {
   if (healthInsightsTab === "roster" && healthRosterViewState.selectedDeviceId) {
@@ -7117,8 +5010,8 @@ async function doFetchDataset({ userInitiated = false, forceFresh = false } = {}
   }
   resetDeviceDetailsPanelTabsToDefault();
   renderCurrentView();
-  invalidateHealthRefresh();
-  void refreshHealthAssessment();
+  applyHealthPresentation();
+  void refreshHealth();
   updateFetchStatusBar(_lastFetchStartedAt);
   if (currentDataset?.fetchMetrics) {
     const fetchMetricsPayload = {

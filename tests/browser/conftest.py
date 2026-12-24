@@ -97,6 +97,12 @@ class Dashboard:
                       "elapsedSeconds": 1, "cancelUrl": "/api/job/fixture-job-2"}]
         self.labels = {}
         self.deleted = []
+        # Keyed by path; the default is what the server returns before the first check.
+        self.health = {"/api/health": {
+            "networkId": None, "check": None, "comparedWith": None, "rating": "not-checked",
+            "headline": "Not checked: no health data yet", "notes": [], "items": [],
+            "weakLinks": [], "notSeen": [],
+        }}
         page.on("pageerror", lambda error: self.errors.append((dict(self.active), str(error))))
         page.on("console", self.console)
         page.on("requestfailed", self.failed)
@@ -132,6 +138,8 @@ class Dashboard:
                     "otbr-restapi" if "restapi" in name else "otbr-cli")}
                     for name in self.fixtures},
             })
+        elif path in self.health and method == "GET":
+            route.fulfill(json=self.health[path])
         elif path == "/api/device-actions" and method == "GET":
             route.fulfill(json={"enabled": True, "actions": []})
         elif path.startswith("/api/device/") and method == "GET":

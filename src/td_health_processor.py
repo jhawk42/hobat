@@ -1,11 +1,9 @@
-"""Cache-only Thread health processing orchestration."""
+"""Turn cached collections into one stored health check. Never collects."""
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
-import math
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,38 +12,30 @@ from typing import Any, Mapping
 from td_source_authority import source_rank
 from td_const import (
     EXTADDR_DEVICE_LABEL_MAP_FILENAME,
-    OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
+    HA_MATTER_WS_DEVICES_FETCH_ALL_FILENAME,
     OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME,
     OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME,
 )
-from td_device_fields import get_canonical_ext_address, normalize_input_record, normalize_router_id
-from td_health_comparison import ROUTE64_SAMPLE_CONTRACT_VERSION
-from td_health_evaluator import REST_RECOVERY_DATASETS, evaluate_observation
+from td_device_fields import get_canonical_ext_address, normalize_input_record
+from td_health_checks import (
+    CHECK_DATASET_ID, COUNTER_FILES, CheckFacts, build_check_facts, raw_mac_counters,
+)
 from td_health_manifest import HealthDataset, load_health_manifest
 from td_health_observation_model import (
-    Assessment,
     Completeness,
     DeviceSample,
-    EvaluationInputDomain,
-    EvaluationInputState,
-    EvaluationInputs,
     MetricSample,
     Observation,
     RelationshipSample,
-    RoutingRoleSample,
     SourceEvidence,
     device_id_from_ext_address,
-    network_id_from_ext_pan_id,
     relationship_id,
 )
 from otbr_cli_util import canonical_router_rloc16, classify_meshdiag_router_table
-from td_health_policy import HealthPolicy
-from td_health_roster import (
-    RosterFact,
-    extract_roster_facts,
-    normalize_partition_id,
-)
-from td_health_sqlite import SQLiteHealthStore, StaleRosterContextError
+from td_health_roster import RosterFact, extract_roster_facts
+from td_health_sqlite import SQLiteHealthStore
+from td_network_identity import network_id_from_ext_pan_id
+from td_health_unified import SAMPLE_CONTRACT, digest, plain, timestamp
 
 
 class HealthProcessingError(RuntimeError):
@@ -53,11 +43,9 @@ class HealthProcessingError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ProcessingResult:
+class HealthCheck:
     observation: Observation
-    assessment: Assessment
-    observation_created: bool | None
-    assessment_created: bool | None
+    facts: CheckFacts
     roster_facts: tuple[RosterFact, ...] = ()
 
 
@@ -66,8 +54,6 @@ class _SampleRegistration:
     normalized_by_file: dict[str, list[dict[str, Any]]]
     devices: dict[str, dict[str, Any]]
     rloc_devices: dict[str, str | None]
-    router_devices: dict[int, str | None]
-    route_reporter_counts: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -75,7 +61,6 @@ class _SampleProjection:
     devices: dict[str, dict[str, Any]]
     relationships: dict[str, RelationshipSample]
     metrics: dict[tuple[str, str, str], MetricSample]
-    duplicate_relationship_ids: set[str]
 
 
 @dataclass(frozen=True)
@@ -83,16 +68,14 @@ class _ProcessingInputSnapshot:
     payloads: dict[str, Any]
     sources: list[SourceEvidence]
     mtimes: list[int]
-    identity_mtime: int | None
-    identity_digest: str | None
-    identity_source_time: str | None
     completeness: Completeness
-    unified_context: Mapping[str, Any] | None = None
-    evidence_files: frozenset[str] | None = None
+    unified_context: Mapping[str, Any]
+    evidence_files: frozenset[str]
     tables_not_provided: frozenset[tuple[str, str]] = frozenset()
     rest_diagnostics: Mapping[str, Any] | None = None
     rest_child_identities: Mapping[tuple[str, int], str] | None = None
     unresolved_rest_children: bool = False
+    source_states: Mapping[str, str] | None = None
 
 
 def _stable_read(path: Path) -> tuple[Any, str, int]:
@@ -109,14 +92,6 @@ def _stable_read(path: Path) -> tuple[Any, str, int]:
     except json.JSONDecodeError as exc:
         raise HealthProcessingError(f"Invalid JSON in {path.name}: {exc}") from exc
     return payload, hashlib.sha256(content).hexdigest(), after.st_mtime_ns
-
-
-def _source_time(mtime_ns: int, read_time: datetime) -> str | None:
-    try:
-        timestamp = datetime.fromtimestamp(mtime_ns / 1_000_000_000, timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
-    return timestamp.isoformat() if timestamp <= read_time.astimezone(timezone.utc) else None
 
 
 def _records(payload: Any) -> list[dict[str, Any]]:
@@ -149,7 +124,8 @@ def _percent_fraction(value: Any, filename: str) -> float | None:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
     number = float(value)
-    if filename.startswith("td-otbr-cli-meshdiag-"):
+    # OTBR CLI and Matter report percentages; OTBR REST already reports fractions.
+    if filename.startswith(("td-otbr-cli-meshdiag-", "td-ha-matter-ws-")):
         return number / 100.0
     return number
 
@@ -165,37 +141,17 @@ def _integer(value: Any) -> int | None:
     return int(number) if number is not None else None
 
 
-def _rloc_lookup_key(value: Any, *, canonical: bool) -> str | None:
+def _rloc_lookup_key(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     value = value.lower()
     digits = value[2:]
     if (
-        canonical and value.startswith("0x") and 1 <= len(digits) <= 4
+        value.startswith("0x") and 1 <= len(digits) <= 4
         and all(character in "0123456789abcdef" for character in digits)
     ):
         return f"0x{int(digits, 16):04x}"
     return value
-
-
-def _omr_prefix_from_identity(
-    identity: Mapping[str, Any],
-) -> tuple[str | None, str | None]:
-    prefix = identity.get("prefixOmr")
-    mesh = identity.get("prefixMeshLocal")
-    if prefix is None:
-        return None, None
-    if not isinstance(prefix, str) or "/" not in prefix:
-        return None, "identity-invalid"
-    if not isinstance(mesh, str) or "/" not in mesh:
-        return None, "identity-invalid"
-    try:
-        network = ipaddress.IPv6Network(prefix)
-        if network.overlaps(ipaddress.IPv6Network(mesh)):
-            return None, "identity-invalid"
-    except ValueError:
-        return None, "identity-invalid"
-    return str(network), None
 
 
 def _normalize_samples(
@@ -206,8 +162,6 @@ def _normalize_samples(
     tuple[DeviceSample, ...],
     tuple[RelationshipSample, ...],
     tuple[MetricSample, ...],
-    tuple[str, ...],
-    Mapping[str, tuple[str, ...]],
 ]:
     ordered_files = sorted(
         dataset.files, key=lambda filename: (-source_rank(filename), filename)
@@ -227,176 +181,10 @@ def _normalize_samples(
         )
         for device_id, value in sorted(projection.devices.items())
     )
-    device_ipv6_addresses = {
-        device_id: tuple(sorted(value.get("ipv6Addresses", ())))
-        for device_id, value in projection.devices.items()
-        if value.get("ipv6AddressReported") and not value.get("ipv6AddressInvalid")
-    }
     return (
         device_samples,
         tuple(projection.relationships[key] for key in sorted(projection.relationships)),
         tuple(projection.metrics[key] for key in sorted(projection.metrics)),
-        tuple(sorted(projection.duplicate_relationship_ids)),
-        device_ipv6_addresses,
-    )
-
-
-def _routing_role_samples(
-    payloads: Mapping[str, Any], devices: tuple[DeviceSample, ...],
-) -> tuple[RoutingRoleSample, ...]:
-    eligible_ids = {
-        device.device_id for device in devices
-        if (device.role or "").lower() in {"router", "leader"}
-    }
-    samples: dict[tuple[str, str], RoutingRoleSample] = {}
-    for filename, payload in sorted(payloads.items()):
-        for raw_record in _records(payload):
-            record = normalize_input_record(raw_record, source=filename)
-            address = get_canonical_ext_address(record)
-            if not address or f"extaddr:{address}" not in eligible_ids:
-                continue
-            device_id = f"extaddr:{address}"
-            stats = record.get("timeStatistics")
-            if isinstance(stats, dict) and any(
-                key in stats for key in (
-                    "trackedTime", "tracked_time", "routerTime", "router_time",
-                    "leaderTime", "leader_time",
-                )
-            ):
-                values = tuple(
-                    stats[preferred] if preferred in stats else stats.get(alias)
-                    for preferred, alias in (
-                        ("trackedTime", "tracked_time"),
-                        ("routerTime", "router_time"),
-                        ("leaderTime", "leader_time"),
-                    )
-                )
-            else:
-                mle = record.get("mleCounters")
-                if not isinstance(mle, dict) or not any(
-                    key in mle for key in (
-                        "totalTrackingTime", "routerRoleTime", "leaderRoleTime",
-                    )
-                ):
-                    continue
-                values = tuple(mle.get(key) for key in (
-                    "totalTrackingTime", "routerRoleTime", "leaderRoleTime",
-                ))
-            times = tuple(
-                number if number is not None and math.isfinite(number) else None
-                for value in values for number in (_number(value),)
-            )
-            samples[(device_id, filename)] = RoutingRoleSample(
-                device_id, filename, *times,
-            )
-    return tuple(samples[key] for key in sorted(samples))
-
-
-def _partition_membership_inputs(
-    *,
-    dataset: HealthDataset,
-    payloads: Mapping[str, Any],
-    devices: tuple[DeviceSample, ...],
-    network_id: str,
-    completeness: Completeness,
-    manifest,
-) -> tuple[EvaluationInputDomain, Mapping[str, Any] | None]:
-    partition_field = "leaderData.partitionId"
-    authorized_sources = manifest.roster_policy.sources.get(partition_field, {})
-    source_files = tuple(
-        filename for filename in dataset.files if filename in authorized_sources
-    )
-    if not source_files:
-        return (
-            EvaluationInputDomain(EvaluationInputState.NOT_APPLICABLE),
-            None,
-        )
-
-    observed_ids = frozenset(device.device_id for device in devices)
-    claims: dict[str, set[int]] = {}
-    sources_by_device: dict[str, set[str]] = {}
-    invalid_devices: set[str] = set()
-    source_files_with_claims: set[str] = set()
-    for filename in source_files:
-        for raw_record in _records(payloads.get(filename)):
-            record = normalize_input_record(raw_record, source=filename)
-            leader_data = record.get("leaderData")
-            if not isinstance(leader_data, Mapping) or "partitionId" not in leader_data:
-                continue
-            raw_partition_id = leader_data["partitionId"]
-            if raw_partition_id is None:
-                continue
-            try:
-                device_id = device_id_from_ext_address(
-                    get_canonical_ext_address(record)
-                )
-            except ValueError:
-                continue
-            if device_id not in observed_ids:
-                continue
-
-            source_files_with_claims.add(filename)
-            sources_by_device.setdefault(device_id, set()).add(filename)
-            partition_id = normalize_partition_id(raw_partition_id)
-            if partition_id is None:
-                invalid_devices.add(device_id)
-            else:
-                claims.setdefault(device_id, set()).add(partition_id)
-
-    conflicting_devices = {
-        device_id for device_id, values in claims.items() if len(values) > 1
-    }
-    missing_devices = observed_ids - set(claims) - invalid_devices
-    partition_devices: dict[int, list[str]] = {}
-    partition_sources: dict[int, set[str]] = {}
-    for device_id, values in claims.items():
-        if len(values) != 1 or device_id in invalid_devices:
-            continue
-        partition_id = next(iter(values))
-        partition_devices.setdefault(partition_id, []).append(device_id)
-        partition_sources.setdefault(partition_id, set()).update(
-            sources_by_device.get(device_id, ())
-        )
-    partitions = [
-        {
-            "partitionId": partition_id,
-            "deviceIds": sorted(partition_devices[partition_id]),
-            "sourceFiles": sorted(partition_sources[partition_id]),
-        }
-        for partition_id in sorted(partition_devices)
-    ]
-    assigned_devices = {
-        device_id for partition in partitions for device_id in partition["deviceIds"]
-    }
-    unassigned_devices = (
-        missing_devices | invalid_devices | conflicting_devices
-    )
-    if conflicting_devices:
-        membership_state = "conflicting"
-    elif invalid_devices:
-        membership_state = "invalid"
-    elif not assigned_devices:
-        membership_state = "missing"
-    elif unassigned_devices:
-        membership_state = "partial"
-    else:
-        membership_state = "supported"
-
-    return (
-        EvaluationInputDomain(EvaluationInputState.AVAILABLE),
-        {
-            "membershipState": membership_state,
-            "networkId": network_id,
-            "totalDeviceCount": len(observed_ids),
-            "assignedDeviceCount": len(assigned_devices),
-            "missingDeviceIds": sorted(missing_devices),
-            "invalidDeviceIds": sorted(invalid_devices),
-            "conflictingDeviceIds": sorted(conflicting_devices),
-            "unassignedDeviceIds": sorted(unassigned_devices),
-            "partitions": partitions,
-            "sourceFiles": sorted(source_files_with_claims),
-            "observationCompleteness": completeness.value,
-        },
     )
 
 
@@ -407,9 +195,6 @@ def _register_sample_devices(
 ) -> _SampleRegistration:
     devices: dict[str, dict[str, Any]] = {}
     rloc_devices: dict[str, str | None] = {}
-    reject_ambiguous_rlocs = dataset.unified_recipe is not None or dataset.dataset_id in REST_RECOVERY_DATASETS
-    router_devices: dict[int, str | None] = {}
-    route_reporter_counts: dict[str, int] = {}
     normalized_by_file: dict[str, list[dict[str, Any]]] = {}
     for filename in ordered_files:
         normalized_by_file[filename] = [
@@ -430,9 +215,6 @@ def _register_sample_devices(
                     "state": None,
                     "isBorderRouter": False,
                     "sourceFiles": set(),
-                    "ipv6Addresses": set(),
-                    "ipv6AddressReported": False,
-                    "ipv6AddressInvalid": False,
                 },
             )
             current["sourceFiles"].add(filename)
@@ -440,35 +222,13 @@ def _register_sample_devices(
                 if current[field] is None and isinstance(record.get(field), str):
                     current[field] = record[field]
             current["isBorderRouter"] = current["isBorderRouter"] or record.get("isBorderRouter") is True
-            addresses = record.get("ipv6Addresses")
-            if isinstance(addresses, list):
-                validated_addresses: set[str] = set()
-                for address in addresses:
-                    if not isinstance(address, str):
-                        current["ipv6AddressInvalid"] = True
-                        continue
-                    try:
-                        validated_addresses.add(str(ipaddress.IPv6Address(address)))
-                    except ipaddress.AddressValueError:
-                        current["ipv6AddressInvalid"] = True
-                current["ipv6Addresses"].update(validated_addresses)
-                if not current["ipv6AddressInvalid"]:
-                    current["ipv6AddressReported"] = True
             rloc = record.get("rloc16")
-            key = _rloc_lookup_key(rloc, canonical=reject_ambiguous_rlocs)
+            key = _rloc_lookup_key(rloc)
             if key is not None:
-                if reject_ambiguous_rlocs and key in rloc_devices and rloc_devices[key] != device_id:
+                if key in rloc_devices and rloc_devices[key] != device_id:
                     rloc_devices[key] = None
                 else:
                     rloc_devices[key] = device_id
-            if filename == OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME and dataset.dataset_id == "otbr_cli_diagnostics_fetch":
-                route_reporter_counts[device_id] = route_reporter_counts.get(device_id, 0) + 1
-                router_id = normalize_router_id(record.get("routerId"))
-                if router_id is not None:
-                    if router_id in router_devices and router_devices[router_id] != device_id:
-                        router_devices[router_id] = None
-                    else:
-                        router_devices[router_id] = device_id
     # Label maps enrich names only; they are not presence evidence.
     devices = {
         device_id: value for device_id, value in devices.items()
@@ -478,8 +238,6 @@ def _register_sample_devices(
         normalized_by_file,
         devices,
         rloc_devices,
-        router_devices,
-        route_reporter_counts,
     )
 
 
@@ -491,55 +249,19 @@ def _project_sample_evidence(
 ) -> _SampleProjection:
     devices = registration.devices
     rloc_devices = registration.rloc_devices
-    router_devices = registration.router_devices
-    route_reporter_counts = registration.route_reporter_counts
-    canonical_rlocs = dataset.unified_recipe is not None or dataset.dataset_id in REST_RECOVERY_DATASETS
     relationships: dict[str, RelationshipSample] = {}
     metrics: dict[tuple[str, str, str], MetricSample] = {}
-    duplicate_relationship_ids: set[str] = set()
     for filename, records in registration.normalized_by_file.items():
-        seen_in_file: set[str] = set()
         for record in records:
             reporter_id: str | None = None
             try:
                 reporter_id = device_id_from_ext_address(get_canonical_ext_address(record))
             except ValueError:
-                rloc = _rloc_lookup_key(record.get("rloc16"), canonical=canonical_rlocs)
+                rloc = _rloc_lookup_key(record.get("rloc16"))
                 if rloc is not None:
                     reporter_id = rloc_devices.get(rloc)
             if reporter_id is None:
                 continue
-            try:
-                route_reporter_id = device_id_from_ext_address(get_canonical_ext_address(record))
-            except ValueError:
-                route_reporter_id = None
-            if (filename == OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME
-                    and dataset.dataset_id == "otbr_cli_diagnostics_fetch"
-                    and route_reporter_id == reporter_id
-                    and route_reporter_counts.get(reporter_id) == 1):
-                route = record.get("route")
-                if isinstance(route, dict) and type(route.get("idSequence")) is int and 0 <= route["idSequence"] <= 255:
-                    entries = route.get("routeData")
-                    if isinstance(entries, list) and len(entries) <= 63:
-                        targets: set[str] = set()
-                        valid = True
-                        for entry in entries:
-                            route_id = normalize_router_id(entry.get("routeId")) if isinstance(entry, dict) else None
-                            target_id = router_devices.get(route_id) if route_id is not None else None
-                            if target_id is None or target_id in targets:
-                                valid = False
-                                break
-                            targets.add(target_id)
-                        if valid:
-                            metrics[(reporter_id, "route64Coverage", filename)] = MetricSample(
-                                reporter_id, "route64Coverage", 1.0, "flag", None, filename
-                            )
-                            for target_id in targets - {reporter_id}:
-                                link_id = f"link:route:{reporter_id}->{target_id}"
-                                relationships[link_id] = RelationshipSample(
-                                    link_id, "router-route", reporter_id, target_id,
-                                    None, None, None, None, None, None, None, reporter_id, (filename,),
-                                )
             mac_counters = record.get("macCounters")
             if isinstance(mac_counters, dict):
                 denominator = _number(mac_counters.get("ifTotalPkts"))
@@ -551,6 +273,11 @@ def _project_sample_evidence(
                     if value is not None and denominator is not None and denominator > 0:
                         metrics[(reporter_id, metric_name, filename)] = MetricSample(
                             reporter_id, metric_name, value, "ratio", denominator, filename
+                        )
+                if filename in COUNTER_FILES:
+                    for metric_name, value in raw_mac_counters(mac_counters, filename).items():
+                        metrics[(reporter_id, metric_name, filename)] = MetricSample(
+                            reporter_id, metric_name, value, "count", None, filename
                         )
             mle_counters = record.get("mleCounters")
             if isinstance(mle_counters, dict):
@@ -624,7 +351,7 @@ def _project_sample_evidence(
                         try:
                             child_id = device_id_from_ext_address(get_canonical_ext_address(child))
                         except ValueError:
-                            child_rloc = _rloc_lookup_key(child.get("rloc16"), canonical=canonical_rlocs)
+                            child_rloc = _rloc_lookup_key(child.get("rloc16"))
                             child_id = rloc_devices.get(child_rloc) if child_rloc is not None else None
                     if child_id is None or child_id == reporter_id:
                         continue
@@ -635,14 +362,8 @@ def _project_sample_evidence(
                             "state": None,
                             "isBorderRouter": False,
                             "sourceFiles": {filename},
-                            "ipv6Addresses": set(),
-                            "ipv6AddressReported": False,
-                            "ipv6AddressInvalid": False,
                         }
                     link_id = relationship_id(reporter_id, child_id)
-                    if link_id in seen_in_file:
-                        duplicate_relationship_ids.add(link_id)
-                    seen_in_file.add(link_id)
                     relationships[link_id] = RelationshipSample(
                         relationship_id=link_id,
                         relationship_type=(
@@ -667,47 +388,45 @@ def _project_sample_evidence(
                             if child.get("queuedMessageCount") is None else child["queuedMessageCount"]
                         ),
                     )
-    if dataset.unified_recipe is not None:
-        native_ids: dict[str, set[str]] = {}
-        for records in registration.normalized_by_file.values():
-            for record in records:
-                try:
-                    device_id = device_id_from_ext_address(get_canonical_ext_address(record))
-                except ValueError:
-                    continue
-                for native_id in record.get("nativeNodeIds", []):
-                    native_ids.setdefault(native_id, set()).add(device_id)
-        for filename, records in registration.normalized_by_file.items():
-            if not filename.startswith("td-ha-matter-ws-"):
+    native_ids: dict[str, set[str]] = {}
+    for records in registration.normalized_by_file.values():
+        for record in records:
+            try:
+                device_id = device_id_from_ext_address(get_canonical_ext_address(record))
+            except ValueError:
                 continue
-            for record in records:
-                for link in record.get("nativeRelationships", []):
-                    if link.get("networkType") != "thread" or link.get("unresolvedEndpoints"):
+            for native_id in record.get("nativeNodeIds", []):
+                native_ids.setdefault(native_id, set()).add(device_id)
+    for filename, records in registration.normalized_by_file.items():
+        if not filename.startswith("td-ha-matter-ws-"):
+            continue
+        for record in records:
+            for link in record.get("nativeRelationships", []):
+                if link.get("networkType") != "thread" or link.get("unresolvedEndpoints"):
+                    continue
+                source = native_ids.get(link.get("nativeSourceId"), set())
+                target = native_ids.get(link.get("nativeTargetId"), set())
+                if len(source) != 1 or len(target) != 1 or source == target:
+                    continue
+                source_id, target_id = next(iter(source)), next(iter(target))
+                forward, backward = link.get("sourceToTarget", {}), link.get("targetToSource", {})
+                for reporter, peer, outgoing, incoming in (
+                    (source_id, target_id, forward, backward),
+                    (target_id, source_id, backward, forward),
+                ):
+                    lqi_out, lqi_in = _integer(outgoing.get("lqi")), _integer(incoming.get("lqi"))
+                    rssi = _number(incoming.get("rssi"))
+                    if lqi_out is None and lqi_in is None and rssi is None:
                         continue
-                    source = native_ids.get(link.get("nativeSourceId"), set())
-                    target = native_ids.get(link.get("nativeTargetId"), set())
-                    if len(source) != 1 or len(target) != 1 or source == target:
-                        continue
-                    source_id, target_id = next(iter(source)), next(iter(target))
-                    forward, backward = link.get("sourceToTarget", {}), link.get("targetToSource", {})
-                    for reporter, peer, outgoing, incoming in (
-                        (source_id, target_id, forward, backward),
-                        (target_id, source_id, backward, forward),
-                    ):
-                        lqi_out, lqi_in = _integer(outgoing.get("lqi")), _integer(incoming.get("lqi"))
-                        rssi = _number(incoming.get("rssi"))
-                        if lqi_out is None and lqi_in is None and rssi is None:
-                            continue
-                        link_id = relationship_id(reporter, peer)
-                        relationships.setdefault(link_id, RelationshipSample(
-                            link_id, "router-neighbor", reporter, peer,
-                            lqi_in, lqi_out, None, rssi, None, None, None, reporter, (filename,),
-                        ))
+                    link_id = relationship_id(reporter, peer)
+                    relationships.setdefault(link_id, RelationshipSample(
+                        link_id, "router-neighbor", reporter, peer,
+                        lqi_in, lqi_out, None, rssi, None, None, None, reporter, (filename,),
+                    ))
     return _SampleProjection(
         devices,
         relationships,
         metrics,
-        duplicate_relationship_ids,
     )
 
 
@@ -730,149 +449,6 @@ def _rest_child_identity_evidence(
     return identities, unresolved
 
 
-def _read_processing_inputs(
-    data_dir: Path,
-    dataset: HealthDataset,
-    allow_partial: bool,
-    read_time: datetime,
-) -> _ProcessingInputSnapshot:
-    if dataset.unified_recipe is not None:
-        return _read_unified_inputs(data_dir, dataset, allow_partial, read_time)
-    payloads: dict[str, Any] = {}
-    sources: list[SourceEvidence] = []
-    mtimes: list[int] = []
-    identity_mtime: int | None = None
-    identity_digest: str | None = None
-    identity_source_time: str | None = None
-    rest_diagnostics: Mapping[str, Any] | None = None
-    rest_child_identities = None
-    unresolved_rest_children = False
-    if OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME in dataset.files:
-        rest_child_identities = {}
-    completeness = Completeness.COMPLETE
-    required = [*dataset.files, dataset.health_profile.identity_file]
-    for filename in required:
-        path = data_dir / filename
-        try:
-            payload, digest, mtime = _stable_read(path)
-        except HealthProcessingError:
-            completeness = Completeness.PARTIAL
-            sources.append(SourceEvidence(
-                filename, "",
-                "identity" if filename == dataset.health_profile.identity_file else "final",
-                "missing-or-invalid",
-            ))
-            continue
-        if not isinstance(payload, (dict, list)):
-            completeness = Completeness.PARTIAL
-            continue
-        payloads[filename] = payload
-        mtimes.append(mtime)
-        if filename == dataset.health_profile.identity_file:
-            identity_mtime = mtime
-            identity_digest = digest
-            identity_source_time = _source_time(mtime, read_time)
-        sources.append(SourceEvidence(
-            filename,
-            digest,
-            "identity" if filename == dataset.health_profile.identity_file else "final",
-            "valid",
-            (
-                identity_source_time
-                if filename == dataset.health_profile.identity_file
-                else _source_time(mtime, read_time) if filename in dataset.files
-                else None
-            ),
-        ))
-        checkpoint = path.with_name(
-            path.name.removesuffix(".json") + ".partial.json"
-        )
-        if checkpoint.exists() and checkpoint.stat().st_mtime_ns > mtime:
-            completeness = Completeness.PARTIAL
-
-    for filename in dataset.health_profile.required_outcomes:
-        path = data_dir / filename
-        if not path.exists():
-            if completeness is Completeness.COMPLETE:
-                completeness = Completeness.DEGRADED
-            sources.append(SourceEvidence(filename, "", "outcome", "missing"))
-            continue
-        try:
-            payload, digest, mtime = _stable_read(path)
-        except HealthProcessingError:
-            completeness = Completeness.PARTIAL
-            sources.append(SourceEvidence(filename, "", "outcome", "invalid"))
-            continue
-        effective = payload
-        if filename == OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME:
-            from td_unified_dataset import UnifiedDatasetError, read_rest_diagnostic_recovery
-
-            diagnostic_source = next(
-                (source for source in sources
-                 if source.filename == OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME),
-                None,
-            )
-            identity = payloads.get(dataset.health_profile.identity_file)
-            expected_network = (
-                identity.get("extPanId") if isinstance(identity, dict) else None
-            )
-            try:
-                recovered, _ = read_rest_diagnostic_recovery(
-                    data_dir,
-                    expected_network=expected_network if isinstance(expected_network, str) else None,
-                    expected_outcome_digest=digest,
-                    expected_diagnostics_digest=diagnostic_source.digest if diagnostic_source else None,
-                )
-            except UnifiedDatasetError as exc:
-                raise HealthProcessingError(str(exc)) from exc
-            if recovered is not None:
-                effective = recovered
-                rest_diagnostics = recovered.get("diagnosticRecovery")
-                rest_child_identities, unresolved_rest_children = _rest_child_identity_evidence(
-                    recovered, payloads.get(OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME),
-                )
-        state = _outcome_state(effective)
-        if _outcome_state(payload) is Completeness.DEGRADED:
-            state = Completeness.DEGRADED
-        if state is Completeness.PARTIAL:
-            completeness = Completeness.PARTIAL
-        elif state is Completeness.DEGRADED and completeness is Completeness.COMPLETE:
-            completeness = Completeness.DEGRADED
-        mtimes.append(mtime)
-        sources.append(SourceEvidence(filename, digest, "outcome", state.value))
-
-    if rest_child_identities is not None and rest_diagnostics is None:
-        rest_child_identities, unresolved_rest_children = _rest_child_identity_evidence(
-            None, payloads.get(OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME),
-        )
-    if (
-        dataset.datasource_id == "otbr-restapi" and unresolved_rest_children
-        and completeness is Completeness.COMPLETE
-    ):
-        completeness = Completeness.DEGRADED
-    missing = [filename for filename in required if filename not in payloads]
-    if missing and not allow_partial:
-        raise HealthProcessingError(
-            "Required cached inputs are missing or invalid: " + ", ".join(missing)
-        )
-    if completeness is Completeness.PARTIAL and not allow_partial:
-        raise HealthProcessingError(
-            "Cached inputs are partial; use --allow-partial to persist provisional evidence"
-        )
-    return _ProcessingInputSnapshot(
-        payloads,
-        sources,
-        mtimes,
-        identity_mtime,
-        identity_digest,
-        identity_source_time,
-        completeness,
-        rest_diagnostics=rest_diagnostics,
-        rest_child_identities=rest_child_identities,
-        unresolved_rest_children=unresolved_rest_children,
-    )
-
-
 def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
     from td_dataset_catalog import load_dataset_catalog, resolve_dataset
     from td_unified_dataset import (
@@ -884,11 +460,6 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
         read_rest_diagnostic_recovery,
         read_rest_mesh_qualification,
     )
-    from td_health_unified import (
-        CONTEXT_VERSION, LEGACY_CONTEXT_VERSION, digest, has_typed_ha_observation, plain, timestamp,
-        witness_for_sources,
-    )
-
     catalog = load_dataset_catalog()
     entry = resolve_dataset(catalog, dataset.dataset_id, source=dataset.datasource_id)
     try:
@@ -1007,6 +578,7 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
         if report["coverage"].get("restMeshDiagnostics") != rest_mesh:
             raise HealthProcessingError("Unified REST mesh qualification changed")
     rest_child_tables = None
+    source_states: dict[str, str] = {}
     if dataset.datasource_id == "multi-source" and report.get("builderContract") in {
         "unified-assembly-v10", "unified-assembly-v11", "unified-assembly-v12",
         "unified-assembly-v13", "unified-assembly-v14",
@@ -1037,6 +609,7 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
             if dependency_input is None:
                 raise HealthProcessingError("Unified dependency coverage is missing")
             if dependency_input["status"] != "selected":
+                source_states[domain] = "missing"
                 continue
             try:
                 primary = read_generation(data_dir, dependency, verify_inputs=True, catalog=catalog)
@@ -1046,6 +619,10 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
             if not isinstance(source_coverage, dict) or source_coverage.get("coverage") != primary["coverage"]:
                 raise HealthProcessingError(f"Unified {domain} dependency coverage changed")
             dependency_coverage[domain] = primary["coverage"]
+            source_states[domain] = (
+                "partial" if any(view["declarations"][name]["source"] == domain for name in provisional)
+                else "missing" if primary["healthState"] == "unavailable" else primary["healthState"]
+            )
         cli_coverage = dependency_coverage.get("otbr-cli", {})
         if cli_coverage:
             table_reasons, cli_tables = derive_cli_router_table_evidence(
@@ -1102,6 +679,8 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
             rest_effective_outcome, view["payloads"].get(OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_FILENAME),
         ) if rest_diagnostic_metadata else (None, False)
     )
+    if unresolved_rest_children and source_states.get("otbr-restapi") == "complete":
+        source_states["otbr-restapi"] = "degraded"
     identity_file = dataset.health_profile.identity_file
     if identity_file in view["payloads"]:
         identity = view["payloads"][identity_file]
@@ -1123,7 +702,6 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
             or outcome.get("status") != state
             or outcome.get("sourceSetDigest") != report["sourceSetDigest"]):
         raise HealthProcessingError("Invalid Unified health outcome contract")
-    identity_source = next((source for source in sources if source.filename == identity_file), None)
     # Generated companions never become freshness or observation-identity inputs.
     times = [int(timestamp(s.source_observed_at).timestamp() * 1_000_000_000)
              for s in sources if s.filename in evidence_files and s.source_observed_at]
@@ -1132,94 +710,18 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
     if any(timestamp(s.source_observed_at) > read_time.astimezone(timezone.utc)
            for s in sources if s.source_observed_at):
         raise HealthProcessingError("Original Unified evidence time is in the future")
-    qualified = []
-    for domain in ("otbr-cli", "otbr-restapi"):
-        declarations = [i for i in recipe["rawInputs"] if i["source"] == domain]
-        required = [i for i in declarations if i["required"] or i["role"] in {"identity", "outcome"}]
-        if not required:
-            continue
-        by_name = {s.filename: s for s in sources}
-        valid = all(i["file"] in by_name and by_name[i["file"]].state == "valid"
-                    and by_name[i["file"]].source_observed_at
-                    and (i["role"] != "records" or i["file"] in payloads)
-                    for i in required)
-        if domain == "otbr-cli" and rest_child_tables:
-            valid = False
-        if domain == "otbr-restapi":
-            valid = valid and not unresolved_rest_children
-            valid = valid and all(
-                (rest_mesh is not None and rest_mesh["complete"])
-                if is_v12 and i["file"] == OTBR_RESTAPI_MESH_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME and rest_mesh is not None
-                else _outcome_state(
-                    rest_effective_outcome
-                    if i["file"] == OTBR_RESTAPI_DIAGNOSTICS_FETCH_ALL_OUTCOME_FILENAME
-                    and rest_effective_outcome is not None
-                    else view["payloads"].get(i["file"])
-                ) is Completeness.COMPLETE
-                for i in declarations if i["role"] == "outcome"
-            )
-            if rest_child_tables:
-                valid = valid and all(
-                    router["resolvedChildCount"] == router["childCount"]
-                    for router in rest_child_tables["routers"]
-                )
-        # A newer provisional checkpoint is not a complete negative observation.
-        valid = valid and not any(
-            (data_dir / i["file"].replace(".json", ".partial.json")).exists()
-            and (data_dir / i["file"].replace(".json", ".partial.json")).stat().st_mtime_ns
-            > (data_dir / i["file"]).stat().st_mtime_ns
-            for i in required if i["role"] == "records" and (data_dir / i["file"]).exists()
-        )
-        if valid and completeness is Completeness.COMPLETE:
-            qualified.append(domain)
-    witness = witness_for_sources(report["networkInstance"], sources, qualified[0]) if qualified else None
-    original_evidence = []
-    source_time_by_filename = {
-        item["filename"]: item for item in source_time_provenance
-    }
-    for source in sources:
-        item = dict(
-            filename=source.filename, digest=source.digest, kind=source.kind,
-            state=source.state, sourceObservedAt=source.source_observed_at,
-        )
-        provenance = source_time_by_filename.get(source.filename)
-        if provenance is not None:
-            item.update(
-                timeProvenance=provenance["timeProvenance"],
-                sourceObservationKind=provenance["sourceObservationKind"],
-            )
-        original_evidence.append(item)
     context = {
-        "version": CONTEXT_VERSION if is_v12 else LEGACY_CONTEXT_VERSION, "recipe": plain(recipe),
         "recipeContractDigest": digest(recipe),
-        "reportContractVersion": report["contractVersion"],
         "reportContractDigest": digest([
             report["contractVersion"], report.get("builderContract"),
             recipe["recipeDigest"], recipe["authorityDigest"],
         ]),
-        "originalEvidenceFingerprint": digest(original_evidence),
-        "effectiveCoverage": dict(dataset.health_profile.coverage),
-        "absenceWitness": witness,
     }
-    if is_v12:
-        context["restMeshDiagnostics"] = rest_mesh
-        context["restMeshDiagnosticsDigest"] = digest(rest_mesh)
     if source_time_provenance:
         context["sourceTimeProvenance"] = source_time_provenance
         context["sourceTimeProvenanceDigest"] = digest(source_time_provenance)
     if rest_child_tables:
         context["restChildTableCoverage"] = rest_child_tables
-    if unresolved_rest_children:
-        context["unresolvedRestChildIdentities"] = True
-    if witness is None:
-        if completeness is Completeness.COMPLETE and not has_typed_ha_observation(
-            {"unifiedHealth": context}, dataset,
-        ):
-            completeness = Completeness.DEGRADED
-        context["effectiveCoverage"] = {
-            key: "limited" if value == "sufficient" else value
-            for key, value in context["effectiveCoverage"].items()
-        }
     # Revalidate after companion reads and normalization to close read races.
     try:
         if read_generation(data_dir, entry, verify_inputs=True, catalog=catalog) != report:
@@ -1228,305 +730,117 @@ def _read_unified_inputs(data_dir, dataset, allow_partial, read_time):
         raise HealthProcessingError(str(exc)) from exc
     return _ProcessingInputSnapshot(
         payloads, sources, times,
-        int(timestamp(identity_source.source_observed_at).timestamp() * 1_000_000_000)
-        if identity_source and identity_source.source_observed_at else None,
-        identity_source.digest if identity_source else None,
-        identity_source.source_observed_at if identity_source else None,
         completeness, context, evidence_files,
         frozenset((item["file"], item["rloc16"])
                   for item in report["coverage"].get("tablesNotProvided", ())),
         rest_diagnostics,
         rest_child_identities,
         unresolved_rest_children,
+        source_states,
     )
 
 
-def build_processing_result(
-    *,
-    data_dir: Path,
-    dataset_id: str,
-    policy: HealthPolicy,
-    allow_partial: bool = False,
-    store: SQLiteHealthStore | None = None,
+def _check_facts(
+    inputs: _ProcessingInputSnapshot, devices: tuple[DeviceSample, ...],
+    roster_facts: tuple[RosterFact, ...],
+) -> CheckFacts:
+    ha_available: dict[str, bool] = {}
+    for record in _records(inputs.payloads.get(HA_MATTER_WS_DEVICES_FETCH_ALL_FILENAME)):
+        available = record.get("available")
+        try:
+            device_id = device_id_from_ext_address(get_canonical_ext_address(record))
+        except ValueError:
+            continue
+        if isinstance(available, bool):
+            ha_available[device_id] = available or ha_available.get(device_id, False)
+    return build_check_facts(
+        source_states=inputs.source_states or {},
+        observed_device_ids=(device.device_id for device in devices),
+        roster_facts=roster_facts,
+        source_times={source.filename: source.source_observed_at for source in inputs.sources},
+        ha_available=ha_available,
+    )
+
+
+def build_check(
+    data_dir: Path, *, dataset_id: str = CHECK_DATASET_ID, allow_partial: bool = True,
     processing_time: datetime | None = None,
-) -> ProcessingResult:
+) -> HealthCheck:
+    """Read cached evidence into one check. Nothing is stored."""
     manifest = load_health_manifest()
     dataset = manifest.dataset(dataset_id)
-    read_time = processing_time or datetime.now(timezone.utc)
-    inputs = _read_processing_inputs(data_dir, dataset, allow_partial, read_time)
-    payloads = inputs.payloads
-    sources = inputs.sources
-    mtimes = inputs.mtimes
-    identity_mtime = inputs.identity_mtime
-    identity_digest = inputs.identity_digest
-    identity_source_time = inputs.identity_source_time
-    completeness = inputs.completeness
-
-    identity = payloads.get(dataset.health_profile.identity_file)
-    if not isinstance(identity, dict):
-        raise HealthProcessingError("A valid identity-context file is required")
-    try:
-        network_id = network_id_from_ext_pan_id(identity.get("extPanId"))
-    except ValueError as exc:
-        raise HealthProcessingError(f"Invalid extPanId identity: {exc}") from exc
+    now = processing_time or datetime.now(timezone.utc)
+    inputs = _read_unified_inputs(data_dir, dataset, allow_partial, now)
+    identity = inputs.payloads[dataset.health_profile.identity_file]
+    network_id = network_id_from_ext_pan_id(identity["extPanId"])
     network_name = identity.get("networkName")
-    if not isinstance(network_name, str):
-        network_name = None
-
-    sample_dataset = replace(dataset, files=tuple(sorted(inputs.evidence_files))) if inputs.evidence_files is not None else dataset
-    available_finals = {
-        filename: payloads[filename]
-        for filename in sample_dataset.files
-        if filename in payloads
-    }
-    devices, relationships, metrics, duplicate_relationship_ids, device_ipv6_addresses = _normalize_samples(
-        sample_dataset, available_finals, inputs.tables_not_provided, inputs.rest_child_identities
+    sample_dataset = replace(dataset, files=tuple(sorted(inputs.evidence_files)))
+    evidence = {filename: inputs.payloads[filename] for filename in sample_dataset.files}
+    devices, relationships, metrics = _normalize_samples(
+        sample_dataset, evidence, inputs.tables_not_provided, inputs.rest_child_identities
     )
     controller_snapshot_files = {
-        item["filename"]
-        for item in (inputs.unified_context or {}).get("sourceTimeProvenance", ())
+        item["filename"] for item in inputs.unified_context.get("sourceTimeProvenance", ())
         if item.get("sourceObservationKind") == "controller-snapshot"
     }
     roster_facts = tuple(
         fact
-        for filename in sample_dataset.files if filename in available_finals
-        for record in _records(available_finals[filename])
+        for filename in sample_dataset.files
+        for record in _records(evidence[filename])
         for fact in extract_roster_facts(record, filename=filename, dataset=dataset,
                                          policy=manifest.roster_policy,
                                          evidence_files=inputs.evidence_files)
-        if not (
-            filename in controller_snapshot_files and fact.value_class == "transient"
-        )
+        if not (filename in controller_snapshot_files and fact.value_class == "transient")
     )
-    partition_membership, partition_membership_evidence = (
-        _partition_membership_inputs(
-            dataset=sample_dataset,
-            payloads=available_finals,
-            devices=devices,
-            network_id=network_id,
-            completeness=completeness,
-            manifest=manifest,
-        )
-    )
-    omr_prefix, omr_reason = _omr_prefix_from_identity(identity)
-    external_routing_applicable = (
-        dataset.health_profile.border_router_authority
-        and dataset.health_profile.coverage["externalRouting"] != "missing"
-    )
-    if not external_routing_applicable:
-        omr_domain = EvaluationInputDomain(EvaluationInputState.NOT_APPLICABLE)
-        omr_prefix = None
-        omr_source = None
-        ipv6_domain = EvaluationInputDomain(EvaluationInputState.NOT_APPLICABLE)
-        complete_ipv6_addresses = None
-        retained_ipv6_addresses: Mapping[str, tuple[str, ...]] = {}
-    else:
-        omr_source = (
-            {
-                "filename": dataset.health_profile.identity_file,
-                "digest": identity_digest or "",
-                "sourceObservedAt": identity_source_time or "",
-            }
-        )
-        if identity_mtime is None or identity_source_time is None:
-            omr_domain = EvaluationInputDomain(
-                EvaluationInputState.UNAVAILABLE,
-                ("identity-source-time-unavailable",),
-            )
-            omr_prefix = None
-        elif omr_reason is not None:
-            omr_domain = EvaluationInputDomain(
-                EvaluationInputState.UNAVAILABLE, (omr_reason,)
-            )
-            omr_prefix = None
-        else:
-            omr_domain = EvaluationInputDomain(EvaluationInputState.AVAILABLE)
-        retained_ipv6_addresses = device_ipv6_addresses
-        device_ids = frozenset(device.device_id for device in devices)
-        if device_ids <= device_ipv6_addresses.keys():
-            ipv6_domain = EvaluationInputDomain(EvaluationInputState.AVAILABLE)
-            complete_ipv6_addresses = dict(device_ipv6_addresses)
-        else:
-            ipv6_domain = EvaluationInputDomain(
-                EvaluationInputState.UNAVAILABLE,
-                ("device-addresses-not-retained",),
-            )
-            complete_ipv6_addresses = None
-    source_set_digest = hashlib.sha256(
-        "\0".join(f"{source.filename}:{source.digest}" for source in sorted(sources, key=lambda item: item.filename)).encode("utf-8")
-    ).hexdigest()
-    if inputs.unified_context:
-        from td_health_unified import digest
-        source_set_digest = digest([
-            dict(filename=source.filename, digest=source.digest, kind=source.kind,
-                 state=source.state, sourceObservedAt=source.source_observed_at)
-            for source in sorted(sources, key=lambda item: item.filename)
-        ])
-    observed_ns = max(mtimes, default=0)
-    observed_at = datetime.fromtimestamp(observed_ns / 1_000_000_000, timezone.utc).isoformat()
-    now = processing_time or datetime.now(timezone.utc)
-    observation_parts = (dataset.datasource_id, dataset.dataset_id, network_id,
-                         observed_at, source_set_digest)
-    if dataset.dataset_id == "otbr_cli_diagnostics_fetch":
-        observation_parts += (ROUTE64_SAMPLE_CONTRACT_VERSION,)
-    if inputs.unified_context:
-        # The assembly contract changes completeness and samples for identical evidence.
-        observation_parts += ("comparison-v1-unified", inputs.unified_context["recipeContractDigest"],
-                              inputs.unified_context["reportContractDigest"])
-        if inputs.unified_context.get("sourceTimeProvenanceDigest"):
-            observation_parts += (inputs.unified_context["sourceTimeProvenanceDigest"],)
-        if inputs.rest_diagnostics is not None or inputs.unified_context.get("restChildTableCoverage"):
-            from td_health_unified import digest
-            observation_parts += (digest({
-                "restDiagnostics": inputs.rest_diagnostics,
-                "restChildTableCoverage": inputs.unified_context.get("restChildTableCoverage"),
-                "unresolvedRestChildIdentities": inputs.unresolved_rest_children,
-                "restChildIdentities": [
-                    [parent, child_id, ext]
-                    for (parent, child_id), ext in sorted((inputs.rest_child_identities or {}).items())
-                ],
-            }),)
-    elif inputs.rest_diagnostics and (
-        inputs.unresolved_rest_children or inputs.rest_child_identities or any(
-            inputs.rest_diagnostics.get("summary", {}).get(key, 0)
-            for key in ("recoveredChildren", "recoveredRouters")
-        )
-    ):
-        recovery_digest = hashlib.sha256(json.dumps(
-            {
-                "recovery": inputs.rest_diagnostics,
-                "unresolvedChildIdentities": inputs.unresolved_rest_children,
-                "childIdentities": [
-                    [parent, child_id, ext]
-                    for (parent, child_id), ext in sorted((inputs.rest_child_identities or {}).items())
-                ],
-            }, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")).hexdigest()
-        observation_parts += (inputs.rest_diagnostics["contractVersion"], recovery_digest)
-    observation_key = "\0".join(observation_parts)
-    observation_id = "observation:" + hashlib.sha256(observation_key.encode("utf-8")).hexdigest()[:24]
+    sources = tuple(sorted(inputs.sources, key=lambda item: item.filename))
+    source_set_digest = digest([
+        dict(filename=source.filename, digest=source.digest, kind=source.kind,
+             state=source.state, sourceObservedAt=source.source_observed_at)
+        for source in sources
+    ])
+    observed_at = datetime.fromtimestamp(max(inputs.mtimes) / 1_000_000_000, timezone.utc).isoformat()
+    # The ID covers everything that can change the stored samples. Changing it would store
+    # checks that are already in the database a second time.
+    parts = [
+        dataset.datasource_id, dataset.dataset_id, network_id, observed_at, source_set_digest,
+        SAMPLE_CONTRACT, inputs.unified_context["recipeContractDigest"],
+        inputs.unified_context["reportContractDigest"],
+    ]
+    if inputs.unified_context.get("sourceTimeProvenanceDigest"):
+        parts.append(inputs.unified_context["sourceTimeProvenanceDigest"])
+    if inputs.rest_diagnostics is not None or inputs.unified_context.get("restChildTableCoverage"):
+        parts.append(digest({
+            "restDiagnostics": inputs.rest_diagnostics,
+            "restChildTableCoverage": inputs.unified_context.get("restChildTableCoverage"),
+            "unresolvedRestChildIdentities": inputs.unresolved_rest_children,
+            "restChildIdentities": [
+                [parent, child_id, ext]
+                for (parent, child_id), ext in sorted((inputs.rest_child_identities or {}).items())
+            ],
+        }))
     observation = Observation(
-        observation_id=observation_id,
+        observation_id="observation:" + hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24],
         datasource_id=dataset.datasource_id,
         dataset_id=dataset.dataset_id,
         network_id=network_id,
-        network_name=network_name,
+        network_name=network_name if isinstance(network_name, str) else None,
         observed_at=observed_at,
         ingested_at=now.isoformat(),
-        completeness=completeness,
+        completeness=inputs.completeness,
         source_set_digest=source_set_digest,
-        sources=tuple(sorted(sources, key=lambda item: item.filename)),
+        sources=sources,
         devices=devices,
         relationships=relationships,
         metrics=metrics,
-        duplicate_relationship_ids=duplicate_relationship_ids,
     )
-    roster_inputs = (
-        store.roster_evaluation_inputs(
-            network_id=network_id,
-            observed_at=observed_at,
-            observed_device_ids=frozenset(device.device_id for device in devices),
-            datasource_id=observation.datasource_id,
-            sources=observation.sources,
-            unified_health=inputs.unified_context,
-        )
-        if store
-        else {
-            "expectedDeviceIds": None,
-            "priorCompleteAbsences": None,
-            "networkRosterRevision": 0,
-            "rosterContext": None,
-            "historyBoundary": None,
-        }
-    )
-    roster_available = store is not None
-    if inputs.unified_context:
-        inputs.unified_context["absenceOrderingAvailable"] = bool(roster_inputs.get("absenceAvailable"))
-        inputs.unified_context["positiveDeviceIds"] = sorted(
-            set(roster_inputs.get("witnessPositiveDeviceIds", []))
-            - {device.device_id for device in devices}
-        )
-    evaluation_inputs = EvaluationInputs(
-        roster=(
-            EvaluationInputDomain(EvaluationInputState.AVAILABLE)
-            if roster_available
-            else EvaluationInputDomain(
-                EvaluationInputState.UNAVAILABLE, ("input-not-retained",)
-            )
-        ),
-        expected_device_ids=roster_inputs["expectedDeviceIds"],
-        absence_history=(
-            EvaluationInputDomain(EvaluationInputState.AVAILABLE)
-            if roster_available and roster_inputs.get("absenceAvailable")
-            else EvaluationInputDomain(
-                EvaluationInputState.UNAVAILABLE, ("input-not-retained",)
-            )
-        ),
-        prior_complete_absences=(
-            roster_inputs["priorCompleteAbsences"]
-            if roster_inputs.get("absenceAvailable") else None
-        ),
-        duplicate_relationships=EvaluationInputDomain(
-            EvaluationInputState.AVAILABLE
-        ),
-        duplicate_relationship_ids=duplicate_relationship_ids,
-        omr_prefix=omr_domain,
-        omr_prefix_value=omr_prefix,
-        omr_source=omr_source,
-        device_ipv6_addresses=ipv6_domain,
-        device_ipv6_address_values=complete_ipv6_addresses,
-        observed_device_ipv6_address_values=retained_ipv6_addresses,
-        roster_context=roster_inputs["rosterContext"],
-        history_boundary=roster_inputs["historyBoundary"],
-        partition_membership=partition_membership,
-        partition_membership_evidence=partition_membership_evidence,
-        routing_role_samples=_routing_role_samples(available_finals, devices),
-    )
-    assessment = evaluate_observation(
-        observation,
-        policy,
-        profile=sample_dataset.health_profile,
-        expected_device_ids=roster_inputs["expectedDeviceIds"] or frozenset(),
-        prior_complete_absences=roster_inputs["priorCompleteAbsences"] or {},
-        assessed_at=now.isoformat(),
-        omr_prefix=omr_prefix,
-        device_ipv6_addresses=device_ipv6_addresses,
-        roster_context=roster_inputs["rosterContext"],
-        network_roster_revision=roster_inputs["networkRosterRevision"],
-        history_boundary=roster_inputs["historyBoundary"],
-        evaluation_inputs=evaluation_inputs,
-        sample_contract_version=(
-            "comparison-v1-unified" if inputs.unified_context else (
-                ROUTE64_SAMPLE_CONTRACT_VERSION
-                if dataset.dataset_id == "otbr_cli_diagnostics_fetch" else "comparison-v1"
-            )
-        ),
-        unified_health=inputs.unified_context,
-        rest_diagnostics=inputs.rest_diagnostics,
-    )
-    return ProcessingResult(observation, assessment, None, None, roster_facts)
+    return HealthCheck(observation, _check_facts(inputs, devices, roster_facts), roster_facts)
 
 
-def process_health(**kwargs: Any) -> ProcessingResult:
-    store: SQLiteHealthStore = kwargs["store"]
-    for attempt in range(3):
-        result = build_processing_result(**kwargs)
-        try:
-            saved = store.save_processing_result(
-                result.observation, result.assessment,
-                roster_facts=result.roster_facts,
-                prepare=True,
-            )
-            break
-        except StaleRosterContextError:
-            if attempt == 2:
-                raise HealthProcessingError(
-                    "Roster changed repeatedly during health processing; retry the assessment."
-                )
-    return ProcessingResult(
-        result.observation,
-        result.assessment,
-        saved.observation_created,
-        saved.assessment_created,
-        result.roster_facts,
+def process_check(
+    data_dir: Path, store: SQLiteHealthStore, *, processing_time: datetime | None = None,
+) -> tuple[HealthCheck, bool]:
+    """Store one check from the combined dataset. The flag tells whether it is new."""
+    check = build_check(data_dir, processing_time=processing_time)
+    return check, store.save_check(
+        check.observation, check.facts, roster_facts=check.roster_facts,
     )

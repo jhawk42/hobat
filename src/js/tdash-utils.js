@@ -1045,7 +1045,6 @@ export function initDetailPanelToggles(panelEl, onClose = () => {}) {
 
 export function initContextDetailsPanel({ host, toggleButton, onVisibilityChanged }) {
   let isCollapsed = false;
-  let mode = "device";
 
   const syncToggleButton = () => {
     if (!toggleButton) return;
@@ -1068,20 +1067,11 @@ export function initContextDetailsPanel({ host, toggleButton, onVisibilityChange
     onVisibilityChanged?.(isCollapsed);
   };
 
-  const setMode = (nextMode) => {
-    mode = nextMode === "finding" ? "finding" : "device";
-    host?.querySelector("#device-details")?.toggleAttribute("hidden", mode !== "device");
-    host?.querySelector("#health-finding-details")?.toggleAttribute("hidden", mode !== "finding");
-  };
-
   toggleButton?.addEventListener("click", () => setCollapsed(!isCollapsed));
   syncToggleButton();
-  setMode(mode);
   return {
-    getMode: () => mode,
     isCollapsed: () => isCollapsed,
     setCollapsed,
-    setMode,
   };
 }
 

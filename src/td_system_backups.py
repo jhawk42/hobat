@@ -14,7 +14,7 @@ from typing import Any
 
 import td_scheduler_lock
 from td_health_observation_store import HOBAT_DATABASE_FILENAME
-from td_health_sqlite import SCHEMA_VERSION
+from td_health_schema import SCHEMA_VERSION
 from td_logging import ROUTINE_LOG_NAMES
 from td_scheduler_lock import (
     SCHEDULER_LOCK_FILENAME,

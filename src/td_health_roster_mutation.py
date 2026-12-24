@@ -7,13 +7,16 @@ import json
 import re
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Mapping
 
 from device_label import normalize_valid_device_label
+from td_health_checks import CHECK_DATASET_ID, NEEDS_UPGRADE
 from td_health_manifest import load_health_manifest
 from td_health_observation_model import device_id_from_ext_address
+from td_health_observation_store import HealthStoreMigrationError
+from td_health_result import OTBR_SOURCES, HealthHistory
 from td_health_roster import compatible_last_known_policy
 
 if TYPE_CHECKING:
@@ -45,7 +48,6 @@ class RosterDeviceMutation:
     updated_at: str
     expected_since: str | None
     event_id: str | None
-    reassessment: tuple[dict, ...] = ()
 
 
 def _validate_network_id(value: str) -> str:
@@ -124,7 +126,6 @@ def set_cli_roster_device(
             now=datetime.now(timezone.utc).isoformat(), origin="cli", actor="cli",
             evidence_basis="manual-cli",
         )
-        result = replace(result, reassessment=tuple(store._reassess_network(connection, network_id)))
         connection.commit()
         return result
     except Exception:
@@ -142,18 +143,21 @@ def apply_browser_roster_action(
     action: str,
     request_id: str,
     expected_revision: int,
-    context_assessment_id: str | None,
+    context_check_id: str | None,
     device_label: str | None,
     reason: str | None,
 ) -> tuple[dict, bool]:
-    """Apply one idempotent, network-scoped browser action and reassess atomically."""
+    """Apply one idempotent, network-scoped browser action."""
     network_id = _validate_network_id(network_id)
     device_id = _validate_device_id(device_id)
     digest_payload = {
-        "action": action, "contextAssessmentId": context_assessment_id,
+        # Always empty now, but part of the digest in receipts that are already stored.
+        "action": action, "contextAssessmentId": None,
         "deviceLabel": device_label, "expectedRevision": expected_revision,
         "deviceId": device_id, "networkId": network_id, "reason": reason,
     }
+    if context_check_id is not None:
+        digest_payload["contextCheckId"] = context_check_id
     request_digest = hashlib.sha256(json.dumps(
         digest_payload, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
@@ -172,20 +176,16 @@ def apply_browser_roster_action(
             connection.rollback()
             return response, False
 
-        context_observation_id = None
-        if context_assessment_id is not None:
+        if context_check_id is not None:
             context = connection.execute(
-                """SELECT o.observation_id, o.network_id FROM assessments a
-                   JOIN observations o USING (observation_id)
-                   WHERE a.assessment_id=?""",
-                (context_assessment_id,),
+                "SELECT network_id FROM observations WHERE observation_id=? AND dataset_id=?",
+                (context_check_id, CHECK_DATASET_ID),
             ).fetchone()
             if context is None:
-                raise RosterMutationNotFoundError("context-assessment-not-found")
+                raise RosterMutationNotFoundError("context-check-not-found")
             if context["network_id"] != network_id:
                 raise RosterMutationConflictError("context-network-mismatch")
-            context_observation_id = context["observation_id"]
-        if action == "enroll" and context_observation_id is None:
+        elif action == "enroll":
             raise RosterMutationConflictError("observation-context-required")
 
         existing = connection.execute(
@@ -194,12 +194,8 @@ def apply_browser_roster_action(
             (network_id, device_id),
         ).fetchone()
         if action == "enroll" and existing is None:
-            candidate = connection.execute(
-                """SELECT 1 FROM device_samples
-                   WHERE observation_id=? AND device_id=? LIMIT 1""",
-                (context_observation_id, device_id),
-            ).fetchone()
-            if candidate is None:
+            history = HealthHistory(connection, network_id)
+            if device_id not in history.present_addresses(history.find(context_check_id)):
                 raise RosterMutationNotFoundError("device-not-found-in-network-context")
         revision_row = connection.execute(
             "SELECT revision FROM network_roster_revisions WHERE network_id=?",
@@ -279,31 +275,26 @@ def apply_browser_roster_action(
                    (event_id, request_id, network_id, device_id, action, from_state,
                     to_state, previous_label, new_label, previous_expected_since,
                     new_expected_since, reason, occurred_at, origin, actor,
-                    context_assessment_id, context_observation_id, evidence_basis,
-                    device_revision, network_revision)
+                    context_observation_id, device_revision, network_revision)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'browser',
-                           'dashboard', ?, ?, NULL, ?, ?)""",
+                           'dashboard', ?, ?, ?)""",
                 (event_id, request_id, network_id, device_id, action,
                  existing["roster_state"] if existing else None, target,
                  existing["label"] if existing else None, next_label,
                  existing["expected_since"] if existing else None, next_epoch,
-                 reason, now, context_assessment_id, context_observation_id,
+                 reason, now, context_check_id,
                  device_revision, network_revision),
             )
-            reassessed = store._reassess_network(connection, network_id)
-            reassessment = {"state": "complete", "assessments": reassessed}
         else:
             next_label = existing["label"]
             device_revision = current_revision
             now = existing["updated_at"]
-            reassessment = {"state": "not-needed", "assessments": []}
 
         response = {
             "schemaVersion": 1, "networkId": network_id, "deviceId": device_id,
             "changed": changed, "eventId": event_id, "rosterState": target,
             "revision": device_revision, "networkRosterRevision": network_revision,
             "updatedAt": now, "reason": reason if changed else existing["reason"],
-            "reassessment": reassessment,
         }
         connection.execute(
             """INSERT INTO roster_mutation_receipts
@@ -485,7 +476,12 @@ def sync_roster(
                 "reason": roster[new]["reason"],
             })
 
-        collections = store._complete_otbr_collections(connection, network_id)
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='check_sources'"
+        ).fetchone() is None:
+            raise HealthStoreMigrationError("maintenance-required", NEEDS_UPGRADE)
+        history = HealthHistory(connection, network_id)
+        collections = {source: history.collections(source) for source in OTBR_SOURCES}
         seen_twice = frozenset().union(*(
             newest[0] & newest[1] for newest in collections.values() if len(newest) > 1
         ))
@@ -517,14 +513,12 @@ def sync_roster(
                 hints.append({"hint": hint, "deviceId": device_id, "label": name(device_id),
                               "lastSeenAt": seen})
 
-        reassessment = []
         if apply and changes:
             for item in changes:
                 _write_change(
                     connection, network_id=network_id, existing=stored.get(item["device_id"]),
                     now=now.isoformat(), origin="sync", actor="roster-sync", **item,
                 )
-            reassessment = store._reassess_network(connection, network_id)
             connection.commit()
         else:
             connection.rollback()
@@ -540,5 +534,5 @@ def sync_roster(
             "enrolled": sum(item["action"] == "enroll" for item in actions),
             "hints": len(hints),
         },
-        "actions": actions, "hints": hints, "reassessment": reassessment,
+        "actions": actions, "hints": hints,
     }

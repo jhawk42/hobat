@@ -125,13 +125,14 @@ Partial or conflicting membership is called out, and the counts are not a
 complete mesh census. Focus or hover over a source information icon to see its
 filename; viewing the panel does not collect additional data.
 
-For a health-eligible dataset, the **Refresh Health** control in Network
-Insights processes the currently loaded cached snapshot with partial input
-allowed. It writes health history in `hobat_v1.db`, but does not collect source
-data, update snapshots, or probe devices.
+**Insights** shows one health result for the whole network, whatever dataset is
+loaded: what needs attention, what changed since last night, and the devices you
+expect to be online. The status bar shows the rating on every view. **Process**
+rebuilds the combined dataset from cached files and stores a new check in
+`hobat_v1.db`; it does not collect source data or probe devices.
 
 In Table view, **Health** inserts Health Status, Health Reason, and Health
-Observed immediately after `deviceLabel`, before `eui`, with **More Info**
+Checked immediately after `deviceLabel`, before `eui`, with **More Info**
 either on or off and for each column category. If `deviceLabel` is absent,
 they appear before `eui`, or at the end if neither field is available.
 Turning Health off restores the dataset column order.
@@ -192,10 +193,9 @@ PYTHONPATH=src python3 -m td_cli --datadir ./data ha-matter-ws all
 # Other sources and processing
 PYTHONPATH=src python3 -m td_cli --datadir ./data mdns thread
 PYTHONPATH=src python3 -m td_cli --datadir ./data process-eve
-PYTHONPATH=src python3 -m td_cli --datadir ./data health process-dataset \
-  --dataset otbr_cli_unified --dry-run
-PYTHONPATH=src python3 -m td_cli --datadir ./data health migrate-history \
-  --dataset all --policy-config-dir /absolute/path/to/server/config --dry-run --json
+PYTHONPATH=src python3 -m td_cli --datadir ./data health
+PYTHONPATH=src python3 -m td_cli --datadir ./data health --changes
+PYTHONPATH=src python3 -m td_cli --datadir ./data health process
 PYTHONPATH=src python3 -m td_cli --datadir ./data merge-dataset
 
 # Health maintenance and complete data-directory backups
@@ -226,48 +226,27 @@ selection and `--confirm`, and only reports `Done` as local acceptance for
 transmission, not remote confirmation. Health processing does not run these
 active operations.
 
-`health process-dataset` is cache-only: it never invokes a collector or modifies source
-snapshots. Remove `--dry-run` to atomically store the observation and assessment
-in the Hobat-wide `hobat_v1.db`; add `--json` for machine-readable output. Use `--dataset all`
-to process every active browser dataset marked `healthEligible: true`; the shared
-manifest is kept in lockstep with that registry contract. Offline assessment
-requires a roster of expected devices and two distinct complete observations.
-Hobat can [keep the roster current](doc/thread_network_health.md#keep-the-roster-current)
-for you. See [Thread Network Health](doc/thread_network_health.md).
-`health migrate-history` is an explicit, backup-first maintenance operation for
-replaying supported retained history; it does not collect data or infer missing
-historical context from current snapshots. It resolves source contracts from a
-bundled, reviewed manifest archive without Git or network access. Archive
-membership does not enable old evaluators, legacy sample formats, renamed
-datasets, or capability upgrades. Stop health writers and consult
-[Thread Network Health](doc/thread_network_health.md) before using it.
-For health-eligible datasets, the dashboard reads the current stored assessment
-through bounded, read-only `/api/health/*` routes. Run `health process-dataset`
-after a successful cache collection to refresh the assessment shown by the browser.
-In Health Insights, Latest follows the newest assessment; choosing or stepping
-through retained runs pins the shared Findings/Device Roster assessment and its
-health coloring. History navigation is read-only. Same-context Refresh Health
-processes the current cached files without starting a collector: a pin remains
-selected, while Latest follows the resulting assessment. Comparison endpoints
-remain independent. Historical roster presence and health coloring are shown
-with current/last-known roster facts and the currently loaded topology/table,
-not reconstructed historical layouts. See
-[Thread Network Health](doc/thread_network_health.md).
+The dashboard and `td_cli health` show the same result, worked out from the
+stored checks of the combined dataset. The nightly run stores one check;
+`health process`, or **Process** in Insights, stores one from the current cached
+files. None of them starts a collection or changes a snapshot. Choose an earlier
+night in Insights to open it; it is judged with today's rules and today's roster,
+and shown over the currently loaded topology and table. See
+[Is my network OK?](doc/thread_network_health.md#is-my-network-ok).
 
-Health purge commands support dry-run previews and require confirmation unless
-`--yes` (or its alias `--apply`) is supplied. The alias also works for other
-commands that already accept `--yes`. Age-based purge also deletes comparisons with either
-endpoint older than the cutoff and all associated comparison items, including
-expired pairs whose observations were already deleted. Preview counts include
-both comparison tables; physical compaction remains a separate
-`system database repack` command. See the
-[purge and backup workflow](doc/thread_network_health.md#purge-and-backup).
-Health is eligible only for CLI, REST, HA Matter and Multi-source Unified.
-Focused datasets keep their selectors and cached diagnostics but no independent
-health result. The backup-first `health purge-retired-results` command removes
-only the seven retired datasets' findings/comparisons and current pointers;
-Unified history, observations and the network roster remain intact. See the
-[four-Unified cutover](doc/thread_network_health.md#four-unified-health-cutover-2026-11-04).
+Offline needs a roster of the devices you expect. Hobat can
+[keep the roster current](doc/thread_network_health.md#keep-the-roster-current)
+for you.
+
+A newer Hobat upgrades the health database by itself, after making a verified copy.
+Version 13 deletes the saved results of the older health system. See
+[Database upgrades](doc/thread_network_health.md#database-upgrades).
+
+`health purge` deletes old checks, one device, or everything. It can preview with
+`--dry-run`, and asks for confirmation unless you add `--yes` (or `--apply`). To make
+the database file smaller afterwards, run `system database repack`. See
+[Purge and backup](doc/thread_network_health.md#purge-and-backup).
+
 `system backups create` uses SQLite's backup API and writes
 a checksummed full-data-directory backup outside the active data directory.
 Stop the web server and all writers before `system backups restore`; restore
@@ -345,6 +324,9 @@ The timer runs the full source workflow, then cache-only Unified and health
 processing, then the roster sync. It then permanently purges expired health
 records if health processing succeeded, even if the roster sync failed.
 On the second Sunday of the month it repacks only after successful purge.
+After a Hobat update it first
+[upgrades the health database](doc/thread_network_health.md#database-upgrades) when
+needed, and repacks the same night if the upgrade deleted old results.
 It skips missed or busy slots, does not retry failures, runs a repeated DST
 wall time once, and skips nonexistent wall times. Pause is runtime-only and
 does not cancel active work. System → Jobs can monitor or cancel the job.
@@ -581,11 +563,8 @@ separately from failed mesh tables; no ping, RLOC target, or host mesh route is
 required. The REST-only collection script enables it for full runs, not `--quick`.
 Normal dashboard Sync remains unchanged. See the
 [REST mesh coverage rules](doc/thread_network_health.md#rest-mesh-diagnostic-responsiveness).
-CLI, REST, HA Matter and Multi-source now have dedicated health profiles;
-mDNS remains enrichment-only and health-ineligible. Explicit
-`health process-dataset --dataset ID` verifies original cached evidence without
-collecting or rewriting the generation. Partial/degraded originals never become
-fresh complete collections. See
+Health checks use the Multi-source dataset and verify its original files. mDNS adds
+service details only. See
 [Unified health qualification](doc/thread_network_health.md#unified-health-qualification).
 `--dataset multi_source_unified` prepares/reuses each source primary once under
 one directory lock, verifies their original evidence, and writes

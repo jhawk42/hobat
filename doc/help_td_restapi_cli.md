@@ -316,7 +316,7 @@ On success, prints `{"cleared": true}` (formatted as JSON). HTTP and connection
 failures use the normal nonzero REST CLI exit codes.
 
 This removes only the remote REST inventory, not Thread credentials, network
-membership, local cached snapshots, diagnostics, or historical health assessments.
+membership, local cached snapshots, diagnostics, or stored health checks.
 No snapshot file is written automatically. An explicit `--output` writes only
 the confirmation result.
 

@@ -203,7 +203,7 @@ for arbitrary unlabeled secrets in unrelated third-party output.
 | `thread-watch` | Collect the passive Thread Watch devices inventory |
 | `mdns` | Scan Thread-related mDNS scopes |
 | `process-eve` | Parse and enhance an Eve Thread layout file |
-| `health` | Process, inspect, or purge health history |
+| `health` | Show network health, or process, inspect, or purge health history |
 | `system` | Create or restore data-directory backups or run a bounded host ping |
 | `source-probe` | Run a fresh live readiness probe for one supported collector source |
 | `unify-dataset` | Materialize a declared source-primary product using cached inputs only |
@@ -308,13 +308,9 @@ earlier successful builds remain committed rather than being rolled back.
 All five are selectable source primaries; fast defaults remain unchanged.
 Retirement of overlapping selectors is coverage-gated; see the
 [current rollout limits](../README.md#cache-only-unified-materialization).
-CLI, REST, HA Matter and Multi-source have dedicated qualified health profiles;
-mDNS remains enrichment-only and health-ineligible. Building does not process
-health: request `health process-dataset --dataset DATASET_ID` explicitly after building.
-Health verifies the bound original cached inputs; stale/missing originals need
-an explicit cache-only rebuild, not a live refresh. Partial/degraded originals
-do not become fresh complete collections. See
-[Unified qualification and retained evidence](thread_network_health.md#unified-health-qualification).
+Building does not store a health check. `health process` does, and rebuilds the
+combined dataset first when its files changed. See
+[Unified health qualification](thread_network_health.md#unified-health-qualification).
 This does not change legacy collector or merge
 commands, fast defaults, or existing health profiles.
 
@@ -439,7 +435,7 @@ td_cli otbr-cli device reset-counters IPV6 --counters {mac,mle,both} --confirm [
 ```
 
 These are explicit active operations and never run during collection, Sync, or
-`health process-dataset`. Both accept only unicast IPv6 addresses without zone
+`health process`. Both accept only unicast IPv6 addresses without zone
 identifiers. Ping is blocking and bounded below the 30-second OTBR command
 ceiling; omitted values use documented positional defaults. `--allow-sed`
 acknowledges active traffic to a sleepy end device.
@@ -632,37 +628,37 @@ td_cli process-eve ...
 ### `health`
 
 ```text
-td_cli health process-dataset --dataset all|DATASET [--allow-partial] [--dry-run] [--json]
-                              [--export-latest [FILE]]
+td_cli health [--changes] [--night YYYY-MM-DD] [--network NETWORK_ID] [--json]
+td_cli health process [--network NETWORK_ID] [--json]
 td_cli health roster [--network NETWORK_ID] [--json]
 td_cli health roster --sync [--apply] [--network NETWORK_ID] [--json [--summary]]
 td_cli health roster --device EXTADDR --state STATE [--reason TEXT]
                               [--network NETWORK_ID] [--json]
-td_cli health compare --before-assessment ID --after-assessment ID [--dry-run] [--json]
 td_cli health migrate (--check | --apply) [--json]
-td_cli health migrate-history --dataset all|DATASET [--network NETWORK_ID]
-                              [--policy-config-dir DIR] [--allow-policy-change]
-                              [--dry-run] [--backup-output DIRECTORY] [--yes | --apply] [--json]
-td_cli health purge [--keep-days DAYS] [--dry-run] [--yes | --apply] [--json]
-td_cli health purge-all [--dry-run] [--yes | --apply] [--json]
-td_cli health purge-by-device --device EXTADDR [--network NETWORK_ID]
+td_cli health purge [--keep-days DAYS | --device EXTADDR [--network NETWORK_ID] | --all]
                               [--dry-run] [--yes | --apply] [--json]
 ```
 
-`process-dataset` assesses approved cached snapshots without starting
-collection. `compare` compares two stored assessments. `migrate-history`
-replays validated retained evidence after an operator-managed backup; run it
-only in a health-writer maintenance window. The processing command also
-supports policy options; see
-[Thread Network Health](thread_network_health.md) for its full contract and
-examples.
+`td_cli health` alone shows the network rating, the reasons and the devices that
+need attention, from facts already stored. `--changes` shows what changed since
+the night before, and `--night` opens an earlier check by its local date. These
+never write. They exit 0, also when there is no health data yet; 1 when the
+result cannot be read, including before a
+[database upgrade](thread_network_health.md#database-upgrades); and 2
+for invalid options. See
+[Is my network OK?](thread_network_health.md#is-my-network-ok) for the rules.
 
-`health migrate --check` reports the schema-only migration plan without
-writing. `--apply` applies supported schema operations using a verified
-SQLite-only recovery copy under `<datadir>/.migration-backups/`; writable store
-startup can apply the same online migrations automatically. Schema migration
-does not replay history. Recovery copies are excluded from directory backups
-and preserved by restore.
+`health process` rebuilds the Unified files from cached snapshots and stores one
+check for the network result. A source without usable files is skipped and named.
+The network comes from `TD_EXT_PAN_ID`, then the cached OTBR network info; use
+`--network` to override that. Processing the same files again stores nothing new. It is what **Process** in the
+dashboard runs, and it never starts collection.
+
+`health migrate --check` shows whether the database needs an upgrade, without
+writing. `--apply` upgrades it now, after making a verified copy under
+`<datadir>/.migration-backups/`. The nightly run and any command that writes health
+data upgrade by themselves, so this is optional. See
+[Database upgrades](thread_network_health.md#database-upgrades).
 
 `health roster` lists the devices you expect to be online. `--sync` previews
 changes that follow address changes and enroll new devices; add `--apply` to
@@ -687,12 +683,11 @@ The dashboard changes one device at a time through
 protect it with the same trusted network or authenticated reverse proxy as the
 other API mutations.
 
-Age purge defaults to 30 retained days and uses an exclusive UTC cutoff.
-`purge-all` removes health-domain records and roster entries but preserves the
-shared database, migrations, and non-health tables. Per-device purge preserves
-shared observations but invalidates assessments derived from affected
-observations. Purge does not remove identities from collector snapshots,
-exports, or existing backups.
+`health purge` deletes checks older than 10 days, or `--keep-days DAYS`. The two
+newest checks and the two newest complete checks are always kept. `--device` deletes
+everything about one address, and `--all` deletes all health data including the
+roster. Snapshots, exports and backups are not changed. A preview does not upgrade an
+older database; it asks you to do that first.
 
 ### `system scheduler`
 

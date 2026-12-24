@@ -230,3 +230,49 @@ def test_labels_stale_body_and_system_database_cleanup(dashboard):
     page.clock.run_for(31000)
     assert len([request for request in dashboard.requests if request[0] == "/api/jobs"]) == before
     assert page.locator("#workspace-jobs-content").text_content() == jobs_content
+
+
+def test_health_lists_open_stored_devices_and_return(dashboard):
+    page = dashboard.page
+    network, address = "extpan:0123456789abcdef", "extaddr:cc00000000000001"
+    check = {"checkId": "check-2", "collectedAt": "2026-12-23T04:31:00Z",
+             "sources": {"otbr-cli": "complete"}}
+    earlier = {"checkId": "check-1", "collectedAt": "2026-12-22T04:32:00Z", "sources": {}}
+    lamp = {"deviceId": address, "name": "Fixture lamp"}
+    detail = {**lamp, "displayLabel": "Fixture lamp", "presenceState": "offline",
+              "rosterState": "expected", "lastEndpointPresenceAt": None}
+    kinds = ("disappeared", "returned", "appeared", "addressChanges", "partitionChanges",
+             "parentChanges", "roleChanges", "weakLinks", "recoveredLinks")
+    dashboard.health = {
+        "/api/health": {
+            "networkId": network, "check": check, "comparedWith": earlier, "rating": "problem",
+            "headline": "Problem: 1 device offline", "notes": [], "weakLinks": [], "notSeen": [],
+            "items": [{"key": "offline:lamp", "rule": "offline", "severity": "problem", "new": True,
+                       "title": "Offline", "summary": "Not seen in the last two complete checks.",
+                       "devices": [lamp]}]},
+        "/api/health/changes": {"check": check, "comparedWith": earlier, "notes": [], "changes": {
+            **dict.fromkeys(kinds, []), "disappeared": [lamp]}},
+        "/api/health/checks": {"networkId": network, "checks": [check, earlier]},
+        "/api/health/capabilities": {"networkResult": 1, "rosterMutation": 1},
+        "/api/health/roster": {
+            "schemaVersion": 2, "checkId": "check-2", "total": 1, "filteredTotal": 1, "limit": 100,
+            "offset": 0, "activeExpectedTotal": 1, "devices": [{
+                **detail, "fields": {}, "fieldCounts": {"fresh": 0, "stale": 0, "conflicted": 0}}]},
+        f"/api/health/roster/{address.replace(':', '%3A')}": {
+            **detail, "revision": 1, "fields": {}, "allowedActions": ["retire"],
+            "disabledActionReasons": {}},
+    }
+    dashboard.sync()
+    dashboard.view("insights")
+    page.wait_for_selector(".health-rating")
+    for tab in ("changes", "attention"):
+        page.evaluate("tab => document.querySelector(`#health-tab-${tab}`).click()", tab)
+        button = page.locator(f"#health-panel-{tab} .health-device-button")
+        button.click()
+        page.wait_for_selector("#health-roster-device-heading", state="visible")
+        assert page.locator(".health-roster-action-bar button").all_inner_texts() == ["Retire Device"]
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.locator("#btn-back-to-health-item").click()
+        page.wait_for_function("name => document.activeElement.textContent === name", arg="Fixture lamp")
+        assert page.locator(f"#health-panel-{tab}").is_visible()
+    assert page.locator("#health-night option").count() == 2

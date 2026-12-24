@@ -19,7 +19,7 @@ tdash.html + tdash.css -> tdash-ui.js
 
 Separate paths through td_webserver.py:
   Health reads      -> GET /api/health/* -> query-only SQLite
-  Health processing -> POST /api/health/process-dataset -> td_cli -> SQLite
+  Health processing -> POST /api/health/process -> td_cli -> Unified files, SQLite
   Device actions    -> POST /api/device-actions -> transient jobs
   Device labels     -> /api/device/{extAddress} and /label-save -> JSON map
   Scheduler         -> timer or run API -> td_cli workflow -> job progress
@@ -36,9 +36,7 @@ identity, authority, and projection ownership across Python and JavaScript.
 
 The catalog owns direct non-health dataset aliases and validates source/dataset
 pairs. Only canonical IDs appear in menus; `multi-source` replaces the synthetic
-`merged` source without renaming cache files or commands. Health IDs use an
-intentional cutover, not aliases; see the
-[operator cutover notes](thread_network_health.md#historical-dataset-identifier-cutover-2026-10-27).
+`merged` source without renaming cache files or commands.
 Canonical recipe lookup remains separate from the optional `selectable` menu
 flag, and source defaults must reference visible recipes in the same source.
 
@@ -211,7 +209,7 @@ reads, applies source-owned normalizers and selected-network/Thread-kind filters
 then verifies the closure again. This is the health sample boundary; aggregate
 rows never supply authority or observation time. See
 [Unified health qualification](thread_network_health.md#unified-health-qualification)
-for retained recipe, absence witness and replay guarantees.
+for the evidence rules.
 
 Unified HTTP row actions run `unify-dataset` asynchronously with
 `--dataset <id> --allow-partial --json`. Their 40-second action estimate gives
@@ -334,7 +332,7 @@ Topology uses a six-node hexagonal mesh SVG with three opposite-node cross-links
 including the top-to-bottom link. Its non-directional links and round nodes
 distinguish it from System; it is a decorative symbol, not a live node count.
 
-The Insights: Health heading ends with a decorative Activity Pulse SVG in the
+The Insights heading has a decorative Activity Pulse SVG in the
 heading text color; it is a static section marker, not a live status indicator.
 
 The Links status label uses a fixed, decorative signal-bars SVG in the current
@@ -342,7 +340,7 @@ text color. It still reports a link count, not a measured signal-strength
 reading; the separate LQ3/LQ2/LQ1 counts are unchanged.
 
 The dashboard also uses API paths and views outside snapshot assembly. Health
-processing consumes approved cached files and writes assessments to
+processing consumes approved cached files and writes checks to
 `hobat_v1.db`; health GET routes read stored projections from that database.
 Device diagnostics run as transient actions and do not update snapshots or
 health history. Device labels use their own static-map API. The Thread Network
@@ -365,20 +363,15 @@ it does not trigger a separate live collection.
 | `GET /api/scheduler` | `handle_scheduler_api` | Read scheduler status, retention, next slot, and last run |
 | `PATCH /api/scheduler` | `handle_scheduler_api` | Pause or resume the timer without cancelling work |
 | `POST /api/scheduler/run` | `handle_scheduler_run_api` | Start a full or quick workflow as a background job |
-| `GET /api/health/summary` | `handle_health_summary_api` | Read a pinned or latest grouped assessment |
-| `GET /api/health/findings` | `handle_health_findings_api` | Read filtered or paginated findings for an assessment |
-| `GET /api/health/devices/{device_id}` | `handle_health_device_api` | Read one device's findings and approved health evidence |
-| `GET /api/health/observations` | `handle_health_observations_api` | Read bounded observation history |
-| `GET /api/health/comparison-endpoints` | `handle_health_comparison_endpoints_api` | Page retained Before/After candidates, resolve defaults/shortcuts, and expose optional adjacent-run metadata |
-| `GET /api/health/comparison` | `handle_health_comparison_pair_api` | Read or derive one arbitrary endpoint pair without writing |
-| `GET /api/health/comparisons` | `handle_health_comparisons_api` | List stored assessment comparisons |
-| `GET /api/health/comparisons/{comparison_id}` | `handle_health_comparison_api` | Read a pinned comparison; apply effective Result/scope filters and counts before paging |
+| `GET /api/health` | `handle_health_api` | Read the network rating, items, weak links and devices not seen, for the newest or a chosen check |
+| `GET /api/health/changes` | `handle_health_changes_api` | Read what changed since the check before |
+| `GET /api/health/checks` | `handle_health_checks_api` | List the stored checks |
+| `POST /api/health/process` | `handle_health_process_api` | Rebuild the combined dataset from cached files and store one check |
+| `GET /api/health/devices/{device_id}` | `handle_health_device_api` | Read one device's items, presence, radio counters and links |
 | `GET /api/health/roster` | `handle_health_roster_api` | Read a paginated network device roster projection |
 | `GET /api/health/roster/{device_id}` | `handle_health_roster_device_api` | Read one device's approved roster fields |
-| `PATCH /api/health/roster/{device_id}` | `handle_health_roster_device_patch_api` | Apply one revision-guarded, idempotent network-scoped lifecycle action and reassess retained evidence |
-| `GET /api/health/latest` | `handle_health_latest_api` | Read the latest eligible assessment |
+| `PATCH /api/health/roster/{device_id}` | `handle_health_roster_device_patch_api` | Apply one revision-guarded, idempotent roster action |
 | `GET /api/health/capabilities` | `handle_health_capabilities_api` | Report health-store read capabilities |
-| `POST /api/health/process-dataset` | `handle_health_process_dataset_api` | Process one approved cached dataset into a health assessment |
 | `POST /api/health/purge` | `handle_health_purge_api` | Start a retention purge job with optional database repack |
 | `GET /api/device-actions` | `handle_device_actions_capabilities_api` | Return the effective global device-action policy and enabled action names |
 | `POST /api/device-actions` | `handle_device_actions_api` | Validate and start one allowed transient device diagnostic action |
@@ -417,137 +410,57 @@ cache-first behavior.
 ### Health and Device-Action Flows
 
 ```text
-Dashboard -> POST /api/health/process-dataset -> web server
-                 -> td_cli health process-dataset -> hobat_v1.db
-Operator maintenance -> td_cli health migrate-history -> verified backup + retained assessment revisions
-Operator maintenance -> td_cli health migrate --check/--apply -> schema registry + .migration-backups/
-Operator maintenance -> td_cli health prepare-history -> derived SQLite evidence
+Dashboard -> POST /api/health/process -> web server
+                 -> td_cli health process -> Unified files + hobat_v1.db
+Scheduler or operator -> td_cli health migrate --apply -> verified copy in .migration-backups/ + upgrade
 CLI or scheduler -> td_cli health roster --sync [--apply]
-                 -> label-map address history + complete OTBR observations
+                 -> label-map address history + complete OTBR sources of the stored checks
 Dashboard -> GET /api/health/* -> web server -> query-only hobat_v1.db read
 Dashboard -> PATCH /api/health/roster/{device_id} -> validate revision/receipt
-                 -> atomic roster + lifecycle audit + receipt + reassessment transaction
+                 -> roster + lifecycle event + receipt in one transaction
 Dashboard -> POST /api/device-actions -> validate -> source action
                                                            -> transient job/result (memory)
 ```
 
-Health processing is cache-only: the server starts a background `td_cli` job
-with `--allow-partial`, which writes health history to `hobat_v1.db` without
-starting a collector, changing a snapshot, rebuilding a Unified generation, or
-probing a device. Health GET
-routes never load the historical manifest archive. Explicit `health migrate-history`
-preflight alone loads the bundled current/archive resolver, discovers retained
-dataset IDs, and validates historical source contracts separately from current
-targets. Only identical retained replay contracts are adapted; original samples
-and historical roster policies are not reprocessed. Locked replay checks the
-same file snapshot and database inventory before backup and cohort writes.
-New audit JSON retains source-resolution provenance without changing native
-assessment identity or the database schema. See
-[historical contract limits](thread_network_health.md#bundled-historical-contracts).
-Health GET
-routes are query-only and return no-store responses. Device-action results and
-jobs are transient; they are not persisted in snapshots, checkpoints, labels,
-or health data. Roster PATCH is the exception to query-only health reads: it
-requires a preexisting supported health schema, checks network/device identity,
-the request receipt and expected device revision in one write transaction,
-applies only an allowed transition, stores the lifecycle event and replay
-receipt, and reassesses from retained evidence before committing. It never
-starts a collector or changes source snapshots, static labels, or observed
-facts. Same-request retries replay the committed response; stale revisions
-require a fresh detail read and confirmation. Historical assessments and
-comparisons remain immutable, while the selected current assessment may gain a
-new roster-aware revision.
+Health processing is cache-only: the server starts a background `td_cli` job that
+rebuilds the Unified generations when their inputs changed, and stores one check in
+`hobat_v1.db`. It does not start a collector, change a source snapshot, or probe a
+device. Health GET routes are query-only and return no-store responses.
+
+Roster PATCH checks the network, the device, the request receipt and the expected
+revision, then stores the change, its lifecycle event and the receipt in one write
+transaction. Repeating a request returns the stored answer; an old revision needs a
+fresh read and confirmation. Results are worked out when they are read, so nothing is
+recalculated.
+
+Device-action results and jobs are transient; they are not persisted in snapshots,
+checkpoints, labels, or health data.
 
 `health roster --sync` previews changes without writing. Apply follows
 `previousExtAddresses` from the label map and can enroll a new device seen in
 both of the two newest qualifying complete collections from the same OTBR
 source. It does not auto-retire devices based on absence or use other sources'
 inventory as enrollment evidence. Moves preserve an operator-owned target
-entry. Changes, lifecycle history, and reassessment commit together. The
+entry. Changes and lifecycle history commit together. The
 scheduler runs this step after health processing in `report` or `apply` mode.
 See [Keep the roster current](thread_network_health.md#keep-the-roster-current).
 
-On eligible complete observations, the shared
-processing path stores the adjacent comparison and unique complete-only
-1/3/7/30-day interval pairs in the same SQLite transaction, subject to the
-existing 2,000-pair cap.
+The roster dialog announces the pending save until commit, then reconciles the views.
+That reconciliation owns its roster-page reads: one for the current filters and, only
+when needed to keep the selected device visible, one after expanding an excluding
+designation/presence filter to All. A failed refresh after a saved change offers a
+refresh-only retry, distinct from an uncertain PATCH outcome's same-request retry.
 
-Roster reassessment shares validated retained evidence only within that
-network's transaction, including nested automatic comparisons. Newly inserted
-assessments become visible to each source/mode-specific history group before
-comparison work. Each dataset still derives its own endpoint/monitoring-epoch
-absence counts, with per-assessment contract validation. CLI and browser writes
-retain the same atomic boundary. Invocation-local admissions never survive it.
-Roster revisions evaluate only the four retained roster/context rule IDs and
-reuse previous non-roster findings. Shared sample-derived coverage and final
-aggregation rebuild pillar states, status/confidence and assessment identities;
-the previous coverage object is not used as a shortcut. Ordinary dataset
-processing still evaluates all rules, and automatic interval comparisons and
-their writes remain inside the existing transaction. Schema v10 introduced
-derived observation bodies and sample-derived comparison fragments, published
-by shared normal processing or bounded explicit `prepare-history`.
-Later transactions verify current native SQL signatures and full contracts
-before reuse, then still admit each assessment individually. Roster/absence
-context, compatibility, headers and final writes remain fresh. PATCH misses
-reconstruct without publishing; GET and dry-run remain query-only. See
-[preparation maintenance and limits](thread_network_health.md#preparing-retained-evidence).
-[td_health_preparation.py](../src/td_health_preparation.py) owns versioned,
-compressed payloads and checksum/input validation; native samples remain
-authoritative. Preparation has per-network record/byte budgets and does not
-cache roster/absence decisions. Explicit maintenance uses bounded observation
-and pair limits plus an inventory-bound continuation cursor; changed history
-requires restarting rather than resuming a stale cursor. Invalid prepared
-payloads or changed native bindings are corruption errors, not successful
-fallbacks. No browser route starts preparation maintenance.
-The dialog announces the pending save until commit, then reconciles the views.
-Post-save reconciliation owns its roster-page reads: one for the current
-filters and, only when needed to keep the selected device visible, one after
-expanding an excluding designation/presence filter to All. Its assessment
-refresh suppresses the ordinary automatic roster read; other refresh callers
-retain it.
-A failed post-commit refresh offers a refresh-only retry, distinct from an
-uncertain PATCH outcome's same-request retry.
+The Devices list combines presence from the selected check with network-scoped
+last-known fields from SQLite; list reads do not fetch individual device details. See
+[Device facts](thread_network_health.md#device-facts).
 
-Newly processed relationship evidence preserves incoming link quality and
-queued-message counts of zero. Preferred fields fall back to aliases only
-when absent or null, not when zero or invalid. A positive queue followed by
-zero can therefore be reported as cleared; missing evidence remains unknown.
-This correction does not rewrite retained observations or change the schema,
-health thresholds, or historical evidence.
-
-The Device Roster list projection combines presence from the pinned assessment
-with network-scoped last-known fields from SQLite; list reads do not fetch
-individual device details. The current schema, v11, also stores network-scoped
-roster EUI aliases separately from observed device IDs. See
-[Thread Network Health](thread_network_health.md#read-api-and-dashboard)
-for the field and sorting contract.
-
-The endpoint inventory GET pages retained assessment metadata and resolves
-defaults and interval candidates over the full history. The arbitrary pair GET
-uses an exact stored pair or derives one from retained evidence in a query-only
-transaction; neither GET invokes health processing. Comparison reads accept
-optional Result and scope filters and return the matching-row count alongside
-the unfiltered comparison count. The health read service and SQLite store apply
-both filters before `LIMIT`/`OFFSET` in one read transaction, including the
-effective Unknown classification for non-comparable or baseline-pruned items.
-The dashboard explicitly requests its Changed default; callers that omit the
-filters retain the unfiltered API behavior. Subject search and supported
-ordering operate across effective matches before paging. The table pager
-offers 25, 50, and 100 rows, defaulting to 100; endpoint-history pages remain
-separate. See
-[Thread Network Health](thread_network_health.md#read-api-and-dashboard) for
-route parameters, latest-After preset selection, Custom endpoint selection,
-filter/count semantics, and lifecycle. For `side=after`, the endpoint inventory
-also returns optional page-independent `selectedAssessmentId`, `older`, and
-`newer` navigation metadata. Adjacent runs use one preferred assessment per
-observation, skip sibling revisions, and remain query-only; this metadata does
-not alter Comparison endpoint state. Findings, Comparison, and Device Roster
-are browser-owned peer tabs; the selected tab, preset intent, disclosure
-state, visible row ranges, selected table page sizes, and pagination remain in
-the browser.
-Findings, Comparison, and Roster each have a local reset that preserves the
-other tabs' state. These navigation choices do not
-change the query-only server contract or comparison policy.
+[td_health_result.py](../src/td_health_result.py) turns the stored facts of each check
+into the network result when it is read; `td_cli health`, the dashboard and roster sync
+all use it. See [Is my network OK?](thread_network_health.md#is-my-network-ok).
+[td_health_schema.py](../src/td_health_schema.py) owns the database schema, currently
+version 13, and its [upgrades](thread_network_health.md#database-upgrades). The first
+health write upgrades an older database; the scheduler does it as its own step.
 
 ## Device Diagnostics
 
@@ -700,7 +613,7 @@ Completed job records are retained temporarily so clients can poll the result.
 Each minute, cleanup removes terminal records older than 15 minutes measured
 from job creation. Shutdown cancels cleanup and remaining background tasks.
 
-Health-processing requests reuse the active job for their dataset. Completion,
+Health-processing requests reuse the active job for their dataset or network. Completion,
 cancellation, and expiry release a dataset's deduplication index only when it
 still belongs to that job, so an older job cannot remove a newer job's entry.
 
@@ -891,7 +804,7 @@ reload fails, the UI distinguishes a saved write from a refresh failure.
 | Thread Network view model | `tdash-thread-network.js`, `tdash-ui.js` | Network facts with source attribution, network-instance context, observation-scoped partitions, and available device/link/role summaries |
 | Presentation | `tdash-layouts.js`, `tdash-topology-utils.js`, `tdash-topology-renderer.js`, `tdash-table-renderer.js` | Seed layouts, vis-network lifecycle, theme projection, topology interaction, and sortable tables |
 | Device diagnostics | `tdash-device-diagnostics.js` | Device-action eligibility, target selection, and result presentation inputs |
-| Health | `tdash-health.js` | Assessment, findings, roster, comparison, and health-job API/rendering workflows |
+| Health | `tdash-health.js` | Network result, changes, nights, roster, device health and health-job API requests and rendering |
 | Status | `tdash-view-status.js` | Active-view status ownership and suppression of stale publishers |
 | Styling | `tdash.css`, `tdash-constants.js` | Responsive layout, controls, palettes, node/edge styles, and vis options |
 
@@ -965,22 +878,12 @@ network-scoped relationship resolution rather than merging raw files again.
 Health datasets declare `healthEligible` and `healthProfile`. A cross-language
 contract test keeps active browser entries marked `healthEligible: true` aligned
 with `td-dataset-manifest.json`, including their source, files, merge strategy,
-extractor, adaptor, and profile. For eligible datasets, `tdash-health.js` reads a
-pinned assessment from `/api/health/*` and can start a same-origin
-`POST /api/health/process-dataset` task. The server always passes
-`--allow-partial`; this task consumes only the current cached files and writes
-health history in `hobat_v1.db`, without starting a collector, modifying a
-snapshot, or probing devices. The browser renders status, five-pillar coverage,
-grouped findings, bounded history metadata, and device-attributed findings.
-Python remains the only verdict owner. The finding view defaults to All for
-each dataset and is held only in browser memory; reloads, dataset changes, and
-Reset restore All.
-The shared Assessment toolbar starts in Latest mode; choosing or stepping
-selects an exact retained assessment for Findings, Device Roster, and health
-coloring. Latest resumes follow mode. Same-context refresh preserves a pin or
-advances follow mode, while Comparison endpoints and each panel's reset state
-remain independent. Historical reads and retries do not invoke the
-`process-dataset` task.
+extractor, adaptor, and profile. The health view does not depend on the loaded
+dataset: `tdash-health.js` reads one network result at startup, after a Sync and
+after processing, and renders it as attention, changes and device lists. Python
+owns every rating and limit. The night selector chooses the check for all three
+lists, the status bar, and table and topology health; it writes nothing. A late
+reply for an older request is dropped.
 
 Collector-derived role booleans remain source facts. OTBR collectors add
 positive `isReed` evidence when a record identifies a child running in FTD

@@ -2,18 +2,14 @@ import assert from "node:assert/strict";
 
 import { computeRowCounts, evaluateDiagnosticOption, getRowRoleProjection, isRowVisibleByNodeFilter } from "../../src/js/tdash-filters.js";
 import { buildDatasetRows } from "../../src/js/tdash-dataset.js";
-import {
-  createHealthComparisonDetailController,
-  formatAge,
-  isComparisonPageForAssessment,
-} from "../../src/js/tdash-health.js";
+import { formatAge } from "../../src/js/tdash-health.js";
 import {
   collectColumns,
   getTableColumnCategories,
   getTableColumnsForCategory,
   getTableFilterLabel,
   setTableHealthColumnsEnabled,
-  setTableHealthFindings,
+  setTableHealthItems,
 } from "../../src/js/tdash-table-renderer.js";
 import { DEVICE_DETAILS_SECTIONS, NODE_FILTER_OPTIONS, NODE_SHAPES, TABLE_PRIORITY_COLUMNS } from "../../src/js/tdash-constants.js";
 import { getColumnValue } from "../../src/js/tdash-utils.js";
@@ -72,22 +68,17 @@ assert.deepEqual(
   ["isBorderRouter", "version", "threadVersion"],
 );
 const healthTableRows = [{ extAddress: "0011223344556677", room: "Lab" }];
-setTableHealthFindings([
-  { deviceIds: ["extaddr:0011223344556677"], status: "moderate", title: "Health finding" },
-], "2026-09-29T00:00:00Z", true);
-assert.deepEqual(collectColumns(healthTableRows).filter((column) => column.startsWith("Health ")), []);
+const healthColumns = () => collectColumns(healthTableRows).filter((column) => column.startsWith("Health "));
+const listed = [{ deviceIds: ["extaddr:0011223344556677"], severity: "attention", title: "Radio problems" }];
+setTableHealthItems(listed, "2026-09-29T00:00:00Z", true);
+assert.deepEqual(healthColumns(), []);
 setTableHealthColumnsEnabled(true);
-assert.deepEqual(
-  collectColumns(healthTableRows).filter((column) => column.startsWith("Health ")),
-  ["Health Status", "Health Reason", "Health Observed"],
-);
-setTableHealthFindings([], "2026-09-29T00:00:00Z", true);
-assert.deepEqual(
-  collectColumns(healthTableRows).filter((column) => column.startsWith("Health ")),
-  ["Health Status", "Health Reason", "Health Observed"],
-);
-setTableHealthFindings([], "", false);
-assert.deepEqual(collectColumns(healthTableRows).filter((column) => column.startsWith("Health ")), []);
+for (const items of [listed, []]) {
+  setTableHealthItems(items, "2026-09-29T00:00:00Z", true);
+  assert.deepEqual(healthColumns(), ["Health Status", "Health Reason", "Health Checked"]);
+}
+setTableHealthItems([], "", false);
+assert.deepEqual(healthColumns(), []);
 setTableHealthColumnsEnabled(false);
 assert.equal(getTableFilterLabel(null, "All nodes"), "All nodes");
 assert.equal(getTableFilterLabel({ selectedOptions: [] }, "All diagnostics"), "All diagnostics");
@@ -213,233 +204,5 @@ assert.equal(explicitBorderRouterCount.borderRouters, 1);
 assert.equal(formatAge(null), "unknown");
 assert.equal(formatAge("not-a-date"), "unknown");
 assert.equal(formatAge(new Date(Date.now() - 30_000).toISOString()), "just now");
-const assessment = { networkId: "extpan:78b9775b001c1cbe", datasetId: "otbr_cli_diagnostics_fetch" };
-const page = { schemaVersion: 1, total: 1, limit: 25, offset: 0, items: [{
-  comparisonId: "comparison:one", networkId: assessment.networkId, datasetId: assessment.datasetId,
-}] };
-assert.equal(isComparisonPageForAssessment(page, assessment, 0), true);
-assert.equal(isComparisonPageForAssessment({ ...page, items: [] }, assessment, 0), true);
-assert.equal(isComparisonPageForAssessment({ ...page, offset: 25 }, assessment, 0), false);
-assert.equal(isComparisonPageForAssessment({ ...page, total: 0 }, assessment, 0), false);
-assert.equal(isComparisonPageForAssessment({ ...page, items: [{ ...page.items[0], networkId: "extpan:0000000000000000" }] }, assessment, 0), false);
-assert.equal(isComparisonPageForAssessment({ ...page, items: [{ ...page.items[0], datasetId: "other" }] }, assessment, 0), false);
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
-}
-
-function comparisonHeader(overrides = {}) {
-  return {
-    comparisonId: "comparison:one",
-    comparisonVersion: 1,
-    beforeAssessmentId: "assessment:before",
-    afterAssessmentId: "assessment:after",
-    beforeObservationId: "observation:before",
-    afterObservationId: "observation:after",
-    baselineState: "available",
-    comparable: true,
-    itemCount: 1,
-    ...overrides,
-  };
-}
-
-function comparisonDetail(header, query, items = [{}]) {
-  return {
-    schemaVersion: 1,
-    ...header,
-    networkId: assessment.networkId,
-    datasetId: assessment.datasetId,
-    search: query.q ?? "",
-    sort: query.sort ?? "subject",
-    direction: query.direction ?? "ascending",
-    filteredItemCount: header.filteredItemCount ?? header.itemCount,
-    limit: query.limit ?? 100,
-    offset: query.offset,
-    items,
-  };
-}
-
-function comparisonControllerFixture(fetchDetail) {
-  const state = {
-    comparison: null,
-    comparisonQueryIdentity: null,
-    comparisonDetailLoading: false,
-    comparisonDetailError: "",
-    comparisonDetailRequestVersion: 0,
-    comparisonDetailRequestIdentity: null,
-    comparisonDetailRequestHeader: null,
-  };
-  const selection = {
-    comparisonId: "comparison:one",
-    scope: "all",
-    result: "changed",
-  };
-  let offset = 0;
-  let summary = comparisonHeader();
-  const controller = createHealthComparisonDetailController({
-    state,
-    getAssessment: () => assessment,
-    getSelection: () => ({ ...selection }),
-    getSummary: () => summary,
-    getOffset: () => offset,
-    setOffset: (value) => { offset = value; },
-    updateSelection: (filter, value) => { selection[filter] = value; },
-    fetchDetail,
-  });
-  return {
-    state,
-    selection,
-    controller,
-    setSummary: (value) => { summary = value; },
-    getOffset: () => offset,
-  };
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  const first = fixture.controller.select("comparison:one", 0);
-  const second = fixture.controller.changeFilter("result", "unchanged");
-  assert.equal(fixture.getOffset(), 0);
-  assert.deepEqual(requests.map(({ filters }) => filters.result), ["changed", "unchanged"]);
-  requests[0].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await first;
-  assert.equal(fixture.state.comparison, null);
-  requests[1].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await second;
-  assert.equal(fixture.state.comparison?.items.length, 1);
-  assert.equal(fixture.state.comparisonQueryIdentity.result, "unchanged");
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  const first = fixture.controller.select("comparison:one", 0);
-  fixture.selection.comparisonId = "comparison:two";
-  fixture.setSummary(comparisonHeader({ comparisonId: "comparison:two" }));
-  const second = fixture.controller.select("comparison:two", 0);
-  requests[0].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await first;
-  assert.equal(fixture.state.comparison, null);
-  requests[1].response.resolve(comparisonDetail(
-    comparisonHeader({ comparisonId: "comparison:two" }),
-    { offset: 0 },
-  ));
-  await second;
-  assert.equal(fixture.state.comparison?.comparisonId, "comparison:two");
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  const initial = fixture.controller.select("comparison:one", 0);
-  requests[0].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await initial;
-  fixture.setSummary(comparisonHeader({ baselineState: "pruned", comparable: false }));
-  const refreshed = fixture.controller.reconcileSummary();
-  assert.equal(requests.length, 2);
-  requests[1].response.resolve(comparisonDetail(
-    comparisonHeader({ baselineState: "pruned", comparable: false }),
-    { offset: 0 },
-    [{ change: "unknown" }],
-  ));
-  await refreshed;
-  assert.equal(fixture.state.comparison?.baselineState, "pruned");
-  assert.equal(fixture.state.comparison.items[0].change, "unknown");
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  const staleRequest = fixture.controller.select("comparison:one", 0);
-  const refreshedHeader = comparisonHeader({ baselineState: "pruned", comparable: false });
-  fixture.setSummary(refreshedHeader);
-  const currentRequest = fixture.controller.reconcileSummary();
-  assert.equal(requests.length, 2);
-  requests[0].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await staleRequest;
-  assert.equal(fixture.state.comparison, null);
-  requests[1].response.resolve(comparisonDetail(refreshedHeader, { offset: 0 }));
-  await currentRequest;
-  assert.equal(fixture.state.comparison?.baselineState, "pruned");
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  const initial = fixture.controller.select("comparison:one", 0);
-  requests[0].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await initial;
-  fixture.setSummary(null);
-  const filtered = fixture.controller.changeFilter("scope", "device");
-  assert.equal(requests.length, 2);
-  requests[1].response.resolve(comparisonDetail(comparisonHeader(), { offset: 0 }));
-  await filtered;
-  assert.equal(fixture.state.comparison?.comparisonId, "comparison:one");
-  assert.equal(fixture.state.comparisonQueryIdentity.scope, "device");
-}
-
-{
-  const requests = [];
-  const fixture = comparisonControllerFixture((id, requestedOffset, _signal, filters) => {
-    const response = deferred();
-    requests.push({ id, offset: requestedOffset, filters, response });
-    return response.promise;
-  });
-  fixture.setSummary(comparisonHeader({ itemCount: 30 }));
-  const pageRequest = fixture.controller.select("comparison:one", 25);
-  requests[0].response.resolve(comparisonDetail(
-    comparisonHeader({ itemCount: 30 }),
-    { offset: 25 },
-    [],
-  ));
-  await Promise.resolve();
-  assert.deepEqual(requests.map(({ offset }) => offset), [25, 0]);
-  assert.equal(fixture.getOffset(), 0);
-  requests[1].response.resolve(comparisonDetail(
-    comparisonHeader({ itemCount: 30 }),
-    { offset: 0 },
-    Array.from({ length: 5 }, () => ({})),
-  ));
-  await pageRequest;
-  assert.equal(fixture.state.comparison?.offset, 0);
-  assert.equal(fixture.state.comparison.items.length, 5);
-}
-
-{
-  let fetchCount = 0;
-  const header = comparisonHeader();
-  const fixture = comparisonControllerFixture(async (_id, requestedOffset, _signal, filters) => {
-    fetchCount += 1;
-    return comparisonDetail(header, { offset: requestedOffset }, [{}]);
-  });
-  await fixture.controller.select("comparison:one", 0);
-  fixture.controller.cancelPending();
-  await fixture.controller.select("comparison:one", 0);
-  assert.equal(fetchCount, 1);
-  assert.equal(fixture.state.comparisonQueryIdentity.result, "changed");
-}
 
 process.stdout.write("phase3 regressions passed\n");

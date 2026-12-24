@@ -3,7 +3,7 @@
 ## Architecture
 
 Hobat is a cache-first system. Collectors write atomic snapshots into one data
-directory; cache-only processing builds Unified products and health assessments;
+directory; cache-only processing builds Unified products and health checks;
 the web server serves cached data or invokes the CLI for an explicit processing
 or collection action. Browser modules assemble dataset rows, derive device
 projections, adapt topology models, filter, lay out, and render the returned data.
@@ -29,7 +29,7 @@ Browser <---- aiohttp web server ----> td_cli subprocess
 
 Eve and Thread Tools provide operator-managed export inputs. Python can
 process an Eve export into a topology snapshot; the Thread Tools topology
-adaptor runs in the browser. The dashboard can read stored health assessments,
+adaptor runs in the browser. The dashboard can read the stored health result,
 request cache-only processing, and start transient device diagnostics. Device
 labels use a separate JSON map and read/update API; the network-scoped roster
 is stored in SQLite. An opt-in scheduler in the web server runs collection and
@@ -41,7 +41,7 @@ maintenance through the same CLI entry point.
 | HTTP server | `td_webserver.py` | Static assets, catalog and source capabilities, data allowlist, cache policy, jobs, health and scheduler APIs, device actions, and device labels |
 | CLI dispatcher | `td_cli.py` | Top-level command tree and command-family dispatch |
 | Collectors and importers | `otbr_cli_*.py`, `otbr_restapi_*.py`, `ha_matter_ws_*.py`, `thread_watch_*.py`, `mdns_*.py`, `eve_process.py` | Source-owned live collection or export parsing, normalization, checkpoints where supported, and final snapshots |
-| Processing | `td_unified_dataset.py`, `merge_dataset.py`, `device_label.py`, `td_device_label_*.py`, `td_health_*.py`, `td_system_*.py` | Cache-only Unified materialization, cross-source merge, label-map maintenance and editing, health assessment/history, and system administration |
+| Processing | `td_unified_dataset.py`, `merge_dataset.py`, `device_label.py`, `td_device_label_*.py`, `td_health_*.py`, `td_system_*.py` | Cache-only Unified materialization, cross-source merge, label-map maintenance and editing, health checks and history, and system administration |
 | Shared contracts | `td_const.py`, `td_dataset_catalog.py`, `td_network_identity.py`, `td_source_authority.py`, `td_source_capabilities.py`, `td_device_fields.py`, `td_device_merge.py`, `td_record_merge.py`, `td_json_key_normalizer.py`, `util_*.py` | Catalog validation, source availability, filenames, identities, fields, merge policies, data paths, network and subprocess helpers |
 | Persistence | Effective data directory | Operator inputs, generated snapshots, and the Hobat-wide `hobat_v1.db` SQLite store |
 
@@ -243,18 +243,17 @@ guessed mask; missing/conflicting evidence skips optional enrichment.
 | `td_device_label_sources.py` | Reads device sightings and names from cached files for label maintenance; makes no map decisions |
 | `extaddr_device_label_map.py` | Static label-map loading |
 | `td_health_manifest.py`, `td-dataset-manifest.json` | Approved health dataset/profile contracts shared with browser registry metadata |
-| `td_health_rules.py`, `td-health-rules.json` | Health finding catalog validation and stable rule metadata |
-| `td_health_cli.py` | Health processing, comparison, bounded history preparation, roster, schema/history migration, and retention command dispatch |
-| `td_health_processor.py`, `td_health_evaluator.py` | Stable cached-file reads, safe normalization, completeness, tagged evaluation context, and Python-owned verdicts |
-| `td_health_unified.py` | Immutable original-evidence closure, retained Unified reproduction contracts, source times, and domain-qualified absence witness identity; no collector or schema changes |
-| `td_health_observation_model.py`, `td_health_policy.py` | Frozen domain contracts and validated health policy |
-| `td_health_observation_store.py`, `td_health_sqlite.py` | Observation persistence boundary, SQLite transactions, current assessment, and bounded retention |
-| [td_health_preparation.py](../src/td_health_preparation.py) | Versioned, digest-checked compressed observation/pair preparation with bounded storage; native retained samples remain authoritative |
-| `td_health_migration.py` | Read-only retained-history inventory, replay adapters, backup-first transactional migration, and report generation |
-| `td_health_manifest_history.py`, `td-dataset-manifest-history.json` | Immutable reviewed historical contracts and history-only source/target resolution; no Git or database I/O |
-| `td_health_graph.py`, `td_health_roster.py`, `td_health_comparison.py` | Topology evidence graph, roster field and identity policy, and stored-assessment comparisons |
-| [td_health_roster_mutation.py](../src/td_health_roster_mutation.py) | CLI/API lifecycle writes and cache-only roster sync; records lifecycle changes and reassesses retained evidence transactionally |
-| `td_health_read.py`, `td_webserver.py` health routes | Query-only SQLite projections, assessment pinning, grouped findings, bounded history, and no-store HTTP responses |
+| `td_health_cli.py` | Network result, health processing, roster, database upgrade, and purge commands |
+| `td_health_processor.py` | Stable cached-file reads, safe normalization, completeness, and building one check |
+| `td_health_unified.py` | Verified original evidence behind a Unified dataset, source times, and stable check identity; no collector or schema changes |
+| `td_health_observation_model.py` | Frozen domain contracts |
+| `td_health_observation_store.py`, `td_health_sqlite.py` | Database filename and limits; storing checks and last-known facts, purge, and roster reads |
+| [td_health_schema.py](../src/td_health_schema.py) | Database schema, versioned upgrades, verified recovery copies, and their cleanup |
+| [td_health_checks.py](../src/td_health_checks.py) | Facts stored per combined check: source completeness, partitions, Home Assistant availability and raw MAC counters |
+| [td_health_result.py](../src/td_health_result.py) | Rules and limits that turn stored facts into one network rating, item list, change list and device view, and the presence history used by roster sync; no writes or saved results |
+| `td_health_graph.py`, `td_health_roster.py` | Topology evidence graph, and roster field and identity policy |
+| [td_health_roster_mutation.py](../src/td_health_roster_mutation.py) | CLI/API roster writes and cache-only roster sync, each saved with its lifecycle events in one transaction |
+| `td_health_read.py`, `td_webserver.py` health routes | Query-only SQLite projections and no-store HTTP responses |
 | `td_system_backups.py`, `td_system_cli.py`, `td_system_database.py`, `td_system_ping.py` | Data-directory backup/restore, SQLite database repacking, and bounded host ping |
 | `util_data.py` | Data-directory resolution and atomic JSON/text writes |
 | `util_network.py`, `util_convert.py`, `util_mac_counters.py`, `util_subprocess.py` | Network, address conversion, counter, and bounded subprocess cleanup helpers |
@@ -283,11 +282,9 @@ to Unified; other source defaults are unchanged. Superseded composite recipes
 remain explicitly resolvable even where hidden from menus. Menu visibility,
 canonical lookup, and health eligibility are separate catalog contracts.
 
-CLI, REST, HA Matter, and Multi-source Unified have dedicated health profiles;
-mDNS remains enrichment-only and health-ineligible. Health processing verifies
-original cached evidence without collecting or rebuilding Unified data.
-Assessments, roster state, comparisons, and retained reproduction context live
-in SQLite; optional latest JSON reports are non-authoritative.
+A health check is built from the Multi-source dataset's original cached files, which
+are verified before reading. `health process` rebuilds that dataset first when its files
+changed. SQLite stores the facts; the result is worked out when it is read.
 
 Roster sync is a separate write from health processing or label maintenance.
 It can follow label-map address history and enroll an untracked address seen
@@ -296,9 +293,6 @@ source. Thread Watch can supply label evidence but does not supply roster,
 Unified, or health evidence. See
 [Keep the roster current](thread_network_health.md#keep-the-roster-current).
 
-`health prepare-history` prepares bounded, resumable retained observation and
-comparison evidence without collection. Prepared payloads are derivative,
-validated against immutable native inputs, and never replace those inputs.
 See [Thread Network Health](thread_network_health.md) and the
 [Unified command reference](help_td_cli.md#unify-dataset).
 
@@ -308,8 +302,8 @@ The dashboard's JavaScript under [src/js/](../src/js/) uses ES modules, except
 for [tdash-theme.js](../src/js/tdash-theme.js), a blocking classic bootstrap
 loaded before styles to apply System/Light/Dark appearance before first paint.
 The vendored vis-network bundle is also loaded as a classic script.
-`tdash-health.js` fetches and renders stored Python verdicts for health-eligible
-datasets. It does not contain health thresholds or reclassify evidence.
+`tdash-health.js` fetches and renders the network health result worked out in
+Python. It does not contain health thresholds or reclassify evidence.
 
 | File | Responsibility |
 |---|---|
@@ -330,7 +324,7 @@ datasets. It does not contain health thresholds or reclassify evidence.
 | `tdash-adaptor-unified.js` | Committed Unified row/model projection, scoped relationship resolution, and typed native links without raw-file dispatch |
 | `tdash-source-authority.js` | Browser projection of catalog source authority for merge ordering |
 | `tdash-device-diagnostics.js` | Eligible device targets and supported transient diagnostic actions |
-| `tdash-health.js` | Health API requests and rendering of server-owned assessments, roster, and comparisons |
+| `tdash-health.js` | Health API requests and rendering of the network result, changes, roster and device health |
 | `tdash-thread-network.js` | Thread Network facts, device/link counts, role holders, observation-scoped partition summaries, and source evidence derived from the active dataset |
 | `tdash-device-projection.js`, `tdash-topology-view-model.js` | Derived per-device capabilities and diagnostic evidence; indexed topology state and pure filter/search visibility calculations |
 | `tdash-topology-utils.js` | Node/edge helpers, indexes, styles, labels, and isolated-node anchors |

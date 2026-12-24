@@ -43,7 +43,9 @@ before relying on it. Both container builds install timezone data. There is
 no catch-up or automatic retry.
 
 Automatic collection is full, followed by health processing and gated purge;
-second-Sunday repack runs only after a successful nightly purge. Stop the
+second-Sunday repack runs only after a successful nightly purge. After an add-on
+update, the nightly run also upgrades the health database when needed; see
+[Database upgrades](../doc/thread_network_health.md#database-upgrades). Stop the
 add-on before restoring its data directory. Retain/export complete INFO logs
 for at least five selected run dates. See the
 [scheduler guide](../README.md#nightly-optional-scheduler) before enabling the

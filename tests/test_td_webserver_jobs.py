@@ -60,7 +60,7 @@ class UnifiedJobsApiTests(unittest.IsolatedAsyncioTestCase):
             status=td_webserver.JOB_STATUS_CANCELLING,
             kind="health",
             source="health",
-            task="health-process-dataset",
+            task="health-process",
             dataset="network-topology",
             created_at=101.0,
         )

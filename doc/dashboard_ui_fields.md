@@ -160,8 +160,8 @@ returns to **All** rather than leaving stale results under the selected label.
 
 The workspace toolbar summarizes the active view: Table shows displayed and
 loaded row counts and displayed columns; Topology shows visible nodes and links;
-Insights shows the selected health assessment's status, completeness, and
-observation age. `Filtered` indicates active restrictions or search. Incomplete
+Insights shows the health rating, the age of the check, and whether it is a past
+check. `Filtered` indicates active restrictions or search. Incomplete
 previews, failed syncs, mixed networks, and unknown network scope remain visible.
 Settings and System do not show dataset status.
 In Insights, the pulse icon follows the status-details button; the redundant
@@ -174,10 +174,8 @@ Use **View status details** beside the summary for exact filters, search and
 sorting, available columns, network scope, and other view-specific context.
 Hover or focus previews the details; click or tap pins them, and Escape or the
 close button dismisses them. Tab enters the details without trapping focus.
-For Health, details describe the selected latest or pinned assessment, including
-its observation time, confidence, network ID, and observed population. The
-Comparison tab's two endpoints remain independent of that selection. Opening
-details does not fetch or process data.
+For Health, details describe the selected check. Opening details does not fetch or
+process data.
 
 ### Thread Device Details
 

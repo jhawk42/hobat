@@ -17,7 +17,6 @@ def _dispatch(argv: list[str]) -> int:
 @pytest.mark.parametrize(
     ("argv", "usage"),
     [
-        (["health"], "usage: td_cli health"),
         (["system"], "usage: td_cli system"),
         (["system", "backups"], "usage: td_cli system backups"),
         (["system", "database"], "usage: td_cli system database"),
@@ -29,6 +28,21 @@ def test_command_without_subcommand_prints_help(argv, usage, capsys):
     assert td_cli.main(argv) == 0
 
     assert usage in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("argv", "forwarded"), [
+    (["health"], []),
+    (["health", "--night", "2026-12-21", "--json"], ["--json", "--night", "2026-12-21"]),
+    (["health", "--changes", "--network", "extpan:1"], ["--changes", "--network", "extpan:1"]),
+    (["health", "migrate", "--check", "--json"], ["migrate", "--check", "--json"]),
+    (["health", "roster", "--network", "extpan:1"], ["roster", "--network", "extpan:1"]),
+    (["health", "process", "--json"], ["process", "--json"]),
+    (["health", "purge", "--all", "--dry-run"], ["purge", "--all", "--dry-run"]),
+])
+def test_health_options_and_commands_reach_the_health_cli(argv, forwarded):
+    with patch.object(td_cli.td_health_cli, "main", return_value=0) as health_main:
+        assert _dispatch(["--datadir", "/tmp/td", *argv]) == 0
+    health_main.assert_called_once_with(["--datadir", "/tmp/td", *forwarded])
 
 
 def test_system_database_repack_is_forwarded_to_system_cli():

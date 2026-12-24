@@ -264,7 +264,6 @@ def test_direct_selection_resolves_current_dataset_and_reopens_only_when_valid()
     assert "event.stopImmediatePropagation();" in selection_source
     assert "if (!record) clearSelectedDeviceDetails();" in selection_source
     assert 'if (record && selection.direct) {' in selection_source
-    assert 'setContextDetailsMode("device");' in selection_source
     assert "contextDetailsController.setCollapsed(false);" in selection_source
     assert "publishDeviceSelection(record, { resolved: true });" in selection_source
 
@@ -484,33 +483,6 @@ def test_diagnostics_tab_and_lifecycle_are_separate_from_sync() -> None:
     assert "buildDeviceDiagnosticsModel" in diagnostics_text
     assert 'DEVICE_ACTIONS.MATTER_PING' in diagnostics_text
     assert 'DEVICE_ACTIONS.SYSTEM_PING' in diagnostics_text
-
-
-def test_network_insights_uses_aggregation_and_dataset_refresh_lifecycle() -> None:
-    ui_text = _read_text(UI_JS)
-    html = _read_text(HTML)
-
-    assert 'id="network-insights-content" role="status" aria-live="polite"' in html
-    assert "aggregateNetworkDiagnosticsForRows," in ui_text
-    assert "function renderNetworkInsights()" in ui_text
-    assert "contentEl.replaceChildren();" in ui_text
-    legacy_start = ui_text.index("function renderLegacyNetworkInsights(contentEl, dataset)")
-    legacy_source = ui_text[legacy_start:ui_text.index("\nfunction ", legacy_start + 1)]
-    assert "aggregateNetworkDiagnosticsForRows(dataset.rows)" in legacy_source
-    assert "renderLegacyNetworkInsights(contentEl, currentDataset);" in ui_text
-    assert 'id="health-insights-workspace" hidden' in html
-    assert 'id="health-insights-announcement"' in html
-    assert "renderHealthInsights(healthWorkspaceEl" in ui_text
-    assert "renderNetworkInsights();\n  const view = currentView;" in ui_text
-    assert "renderNetworkInsights();\ninitDeviceDetailsPanelTabs();" in ui_text
-    assert "NETWORK_INSIGHT_DEVICE_LIMIT = 10" in ui_text
-    assert "condition.triggeredDevices.slice(0, NETWORK_INSIGHT_DEVICE_LIMIT)" in ui_text
-    assert "Load a dataset to view network diagnostic insights." in ui_text
-    assert "dataset.entry.healthEligible === false" in legacy_source
-    assert "Health assessment is unavailable for this dataset." in ui_text
-    assert "No eligible Thread devices are available in this dataset." in ui_text
-    assert "Eligible Thread devices do not provide diagnostic metrics." in ui_text
-    assert "not triggering this condition." in ui_text
 
 
 def test_topology_selection_includes_adapted_node_diagnostic_fields() -> None:

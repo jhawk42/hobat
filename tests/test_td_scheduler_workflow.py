@@ -27,6 +27,8 @@ _NOW = datetime(2026, 11, 8, 4, 20, tzinfo=timezone.utc)
 _ACTIVE = "otbr-restapi --raw node dataset active get"
 _PURGE = "health purge --apply --json"
 _REPACK = "system database repack"
+_UPGRADE = "health migrate --apply --json"
+_PROCESS = "health process --network extpan:0123456789abcdef --json"
 _FULL = (
     "source-probe --source otbr-cli --json",
     "otbr-cli thread-network-info",
@@ -66,7 +68,8 @@ _FULL = (
     "unify-dataset --dataset ha_matter_ws_unified --network extpan:0123456789abcdef --allow-partial --json",
     "unify-dataset --dataset mdns_unified --allow-partial --json",
     "unify-dataset --dataset multi_source_unified --network extpan:0123456789abcdef --allow-partial --json",
-    "health process-dataset --dataset all --allow-partial",
+    _UPGRADE,
+    _PROCESS,
     _PURGE,
 )
 
@@ -310,13 +313,13 @@ def test_roster_sync_follows_health_processing_in_every_mode(tmp_path, mode, com
     fake = _Fake(tmp_path)
     steps = fake.run(settings=replace(_SETTINGS, device_label_mode=mode), quick=quick)["steps"]
     commands = [" ".join(args) for args in fake.argv]
-    assert commands[-3:] == [_FULL[-2], command, _PURGE] if command else commands[-2:] == list(_FULL[-2:])
+    assert commands[-3:] == [_PROCESS, command, _PURGE] if command else commands[-2:] == list(_FULL[-2:])
     assert (_ROSTER_ID in steps) == (command is not None)
 
 
 def test_roster_sync_runs_after_failed_processing_and_its_failure_keeps_maintenance(tmp_path):
     settings = replace(_SETTINGS, device_label_mode="report")
-    failed_health = _Fake(tmp_path, outcomes={_FULL[-2]: RunnerResult(1)})
+    failed_health = _Fake(tmp_path, outcomes={_PROCESS: RunnerResult(1)})
     assert failed_health.run(settings=settings)["steps"][_ROSTER_ID]["status"] == "completed"
 
     failed_sync = _Fake(tmp_path, outcomes={_ROSTER: RunnerResult(1)})
@@ -330,14 +333,18 @@ def test_roster_sync_reports_actual_cli_counts_nightly(tmp_path):
     """A new install has nothing to sync; a device seen on two nights joins on the second."""
     from td_health_observation_store import HOBAT_DATABASE_FILENAME
     from td_health_sqlite import SQLiteHealthStore
+    from td_unified_dataset import build_unified_dataset
     from test_td_health_unified import MISSING, NETWORK, collection, process
 
     fake = _Fake(tmp_path)
     store = None
 
     async def runner(args, *, timeout_s, run_cmd, on_line, **label_options):
-        if args[:2] == ["health", "process-dataset"] and store is not None:
-            process(tmp_path, "otbr_cli_unified", store)
+        if args[:2] == ["health", "process"] and store is not None:
+            # The fake REST scope file has no content that a real build would accept.
+            (tmp_path / OTBR_RESTAPI_DATASET_ACTIVE_FILENAME).unlink()
+            build_unified_dataset(tmp_path, "multi_source_unified", allow_partial=True)
+            process(tmp_path, store)
         if args[:2] == ["health", "roster"]:
             return await run_scheduler_cli(
                 args, tmp_path, timeout_s=timeout_s, run_cmd=run_cmd,
@@ -359,7 +366,36 @@ def test_roster_sync_reports_actual_cli_counts_nightly(tmp_path):
     for day, enrolled in ((1, 0), (2, 2), (3, 0)):
         collection(tmp_path, "otbr_cli_unified", day, positive=True)
         assert nightly()["roster_sync"]["enrolled"] == enrolled
-    assert MISSING in store.expected_device_ids(NETWORK)
+    assert MISSING in {row["device_id"] for row in store.expected_device_records(NETWORK)}
+
+
+def _upgrade_runner(fake, repack):
+    async def runner(args, *, timeout_s, run_cmd, on_line):
+        if " ".join(args) == _UPGRADE:
+            on_line("stdout", json.dumps({
+                "operation": "apply", "outcome": "applied", "sourceSchemaVersion": 12,
+                "targetSchemaVersion": 13, "repackRecommended": repack, "recoveryCopiesDeleted": 4,
+            }))
+        return await fake.runner(args, timeout_s=timeout_s, run_cmd=run_cmd, on_line=on_line)
+    return runner
+
+
+@pytest.mark.parametrize("repack", [False, True])
+def test_upgrade_is_reported_and_repacks_the_same_night_when_recommended(tmp_path, repack):
+    fake = _Fake(tmp_path)
+    result = fake.run(runner=_upgrade_runner(fake, repack), slot=date(2026, 11, 9))
+    assert result["steps"]["health:upgrade"]["upgrade"] == {
+        "from": 12, "to": 13, "upgraded": True, "repack_recommended": repack, "recovery_copies_deleted": 4,
+    }
+    assert (_REPACK.split() in fake.argv) == repack
+
+
+def test_failed_upgrade_stops_everything_that_writes_health_data(tmp_path):
+    fake = _Fake(tmp_path, outcomes={_UPGRADE: RunnerResult(1)})
+    result = fake.run(settings=replace(_SETTINGS, device_label_mode="report"), slot=_MONTHLY)
+    assert result["status"] == "error" and fake.argv[-1] == _UPGRADE.split()
+    for step in ("health:process", _ROSTER_ID, "health:purge", "system:repack"):
+        assert result["steps"][step]["reason"] == "failed-dependency"
 
 
 def _reconcile(records, summary, fake):
@@ -404,7 +440,7 @@ def test_exact_inventory_budgets_and_evidence(tmp_path, caplog, quick, slot, exp
     result = fake.run(quick=quick, slot=slot)
     expected = list(_FULL)
     budgets = [30 if command.startswith("source-probe") else 3600 for command in _FULL[:30]]
-    budgets.extend([600] * 8 + [1800])
+    budgets.extend([600] * 7 + [1800, 600, 1800])
     if expected_mode == "quick":
         for index in (14, 12, 4, 3, 2):
             expected.pop(index)
@@ -468,17 +504,20 @@ def test_rest_guard_rejects_nonmatching_or_invalid_scope(tmp_path, provenance, n
 @pytest.mark.parametrize(("index", "block_from"), [
     (1, None), (10, None), (30, None), (31, None),
     (32, 36), (33, 36), (34, 36), (35, 36),
-    (36, 37), (37, 38), (38, 39),
+    (36, 37), (37, 38), (38, 39), (39, 40),
 ])
 def test_each_processing_gate_and_independent_failures(tmp_path, index, block_from):
     fake = _Fake(tmp_path, outcomes={_FULL[index]: RunnerResult(17)})
     result = fake.run(slot=_MONTHLY)
     expected = (*_FULL, _REPACK)[:block_from]
+    if 32 <= index <= 36:
+        # The upgrade does not depend on the Unified files.
+        expected = (*expected, _UPGRADE)
     assert fake.argv == [command.split() for command in expected]
     assert result["status"] == "error"
     assert len([r for r in result["steps"].values() if r.get("exit") == 17]) == 1
     skipped = [r for r in result["steps"].values() if r.get("reason") == "failed-dependency"]
-    assert len(skipped) == 40 - len(expected)
+    assert len(skipped) == 41 - len(expected)
     assert all(result["steps"][r["blocked_by"]]["status"] != "completed" for r in skipped)
 
 

@@ -48,9 +48,8 @@ for (const fetcher of [never, async () => response(never())]) {
   assert.equal(signal.aborted, true);
 }
 
-const healthStart = source.indexOf("function invalidateHealthRefresh()");
-const healthCode = source.slice(healthStart,
-  source.indexOf('document.getElementById("health-view-filter")', healthStart));
+const healthCode = source.slice(source.indexOf("async function runHealthProcessing()"),
+  source.indexOf("async function cancelHealthProcessing()"));
 const originalFetch = globalThis.fetch;
 const originalSetTimeout = globalThis.setTimeout;
 try {
@@ -69,16 +68,13 @@ try {
       const state = { refreshVersion: 0 };
       const context = vm.createContext({
         healthInsightsState: state,
-        currentDataset: {entry: {value: "dataset", healthEligible: true}},
         startHealthProcessing, fetchHealthJob,
         setTimeout: (fn) => originalSetTimeout(fn, 0),
-        applyHealthAssessmentPresentation() {}, renderHealthStatusSummary() {},
-        renderNetworkInsights() {}, updateHealthRefreshControls() {},
-        updateHealthPresentationControls() {}, recordActivity() {},
-        getCurrentHealthAssessment() { return null; },
+        renderHealthStatusSummary() {}, publishHealthInsightsStatus() {},
+        updateHealthProcessControls() {}, recordActivity() {},
       });
       vm.runInContext(healthCode, context);
-      await context.runHealthRefresh();
+      await context.runHealthProcessing();
       assert.equal(state.refreshStatus, "unconfirmed");
       assert.match(state.refreshDetail, /unconfirmed.*deadline/i);
       assert.equal(state.refreshJobId, phase === "poll" ? "job-1" : null);

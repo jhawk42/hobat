@@ -7,74 +7,9 @@ import pytest
 
 from merge_dataset import DEFAULT_FULL_INPUT_FILES, build_merged_records
 from td_const import EXTADDR_DEVICE_LABEL_MAP_FILENAME
-from td_health_policy import load_health_policy
-from td_health_processor import build_processing_result
 from td_unified_dataset import build_unified_dataset
 from test_td_unified_composition import _seed_all
 from test_td_unified_dataset import ROOT, SOURCE_TIME, _entry, _save, _seed
-
-
-@pytest.mark.parametrize(
-    ("legacy", "replacement"),
-    [
-        ("otbr_cli_topology", "otbr_cli_unified"),
-        ("otbr_restapi_topology", "otbr_restapi_unified"),
-        ("multi_source_otbr_topology_mdns", "multi_source_unified"),
-    ],
-)
-@pytest.mark.usefixtures("archived_health_catalog")
-def test_unified_preserves_original_composite_measured_health_samples(tmp_path, legacy, replacement):
-    if replacement == "multi_source_unified":
-        _seed_all(tmp_path)
-        _save(tmp_path, EXTADDR_DEVICE_LABEL_MAP_FILENAME, {})
-        entries = [_entry("otbr_cli_unified"), _entry("otbr_restapi_unified")]
-    else:
-        entries = [_seed(tmp_path, replacement)]
-    record = {
-        "extAddress": "0011223344556677",
-        "rloc16": "0x1000",
-        "role": "router",
-        "sourceObservedAt": SOURCE_TIME,
-        "macCounters": {"ifTotalPkts": 1000, "ifTotalErrorsTotalPktsRatio": 0.125},
-        "mleCounters": {"newParentCount": 2, "partIdChangesCount": 0},
-        "routerNeighbors": [
-            {"extAddress": "8899aabbccddeeff", "rloc16": "0x2000",
-             "linkQualityIn": 0, "linkQualityOut": 3, "averageRssi": -75}
-        ],
-    }
-    for entry in entries:
-        for item in entry["unified"]["inputs"]:
-            if item["role"] == "records" and item["required"]:
-                _save(tmp_path, item["file"], [record])
-    build_unified_dataset(tmp_path, replacement)
-    policy = load_health_policy()
-    before = build_processing_result(data_dir=tmp_path, dataset_id=legacy, policy=policy)
-    after = build_processing_result(data_dir=tmp_path, dataset_id=replacement, policy=policy)
-
-    def metric_values(observation):
-        return {
-            (metric.device_id, metric.metric, metric.value, metric.unit, metric.denominator)
-            for metric in observation.metrics
-        }
-
-    def relationship_values(observation):
-        return {
-            (link.from_device_id, link.to_device_id, link.relationship_type,
-             link.link_quality_in, link.link_quality_out, link.average_rssi)
-            for link in observation.relationships
-        }
-
-    assert metric_values(before.observation)
-    assert relationship_values(before.observation)
-    assert metric_values(before.observation) <= metric_values(after.observation)
-    assert relationship_values(before.observation) <= relationship_values(after.observation)
-    assert {device.device_id for device in before.observation.devices} <= {
-        device.device_id for device in after.observation.devices
-    }
-    assert after.observation.observed_at == SOURCE_TIME
-    assert all("unified" not in metric.source_file for metric in after.observation.metrics)
-    assert all("unified" not in name
-               for link in after.observation.relationships for name in link.source_files)
 
 
 @pytest.mark.parametrize(

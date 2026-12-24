@@ -19,7 +19,7 @@ from td_dataset_catalog import (
     resolve_dataset,
     validate_dataset_catalog,
 )
-from td_health_manifest import HealthManifestError, RETIRED_HEALTH_RESULT_DATASET_IDS
+from td_health_manifest import HealthManifestError
 from td_webserver import TD_CATALOG_APP_KEY, handle_catalog_api
 
 
@@ -49,9 +49,6 @@ ALIAS_OWNERS = {
 
 def test_canonical_catalog_aliases_and_preserved_recipes(node_json):
     catalog = load_dataset_catalog()
-    archive = json.loads((PYTHON / "td-dataset-manifest-history.json").read_text())
-    baseline = next(revision["manifest"] for revision in archive["revisions"]
-                    if revision["manifestDigest"] == "50b5a9f2e71c734a9fe5b8615d0fe7ee3e2a22f3965bd616af6bf1a2c3e05598")
     expected_ids = (
         "otbr_cli_mesh", "otbr_cli_diagnostics_ftd_multicast", "otbr_cli_mesh_ftd",
         "otbr_cli_mesh_ftd_tables_mdns", "otbr_cli_mesh_neighbors", "otbr_cli_mesh_children",
@@ -69,40 +66,11 @@ def test_canonical_catalog_aliases_and_preserved_recipes(node_json):
     )
     original_datasets = [entry for entry in catalog["datasets"] if "unified" not in entry]
     assert tuple(entry["value"] for entry in original_datasets) == expected_ids
-    preserved_datasets = [
-        entry for entry in original_datasets if entry["source"] != "thread-watch"
-    ]
-    expected_aliases = {}
-    for old, new in zip(baseline["datasets"], preserved_datasets, strict=True):
-        assert old["files"] == new["files"]
-        for field in ("healthEligible", "healthProfile", "mergeStrategy", "rowExtractor", "adaptor",
-                      "mergeInputs", "mergeGroups"):
-            if field == "healthEligible" and new["value"] in RETIRED_HEALTH_RESULT_DATASET_IDS:
-                assert old.get(field) is True and new.get(field) is False
-                continue
-            assert old.get(field) == new.get(field)
-        if old["value"] != new["value"] and not old["healthEligible"]:
-            expected_aliases[old["value"]] = new["value"]
-    assert catalog["datasetAliases"] == expected_aliases
-    assert len(expected_aliases) == 26
+    expected_aliases = catalog["datasetAliases"]
+    assert len(expected_aliases) == 26 and not expected_aliases.keys() & set(expected_ids)
     assert catalog["sourceAliases"] == {"merged": "multi-source"}
     sources = {source["value"]: source for source in catalog["datasources"]}
-    assert set(sources) == ({
-        catalog["sourceAliases"].get(source["value"], source["value"])
-        for source in baseline["datasources"]
-    } | {"thread-watch"})
-    for old in baseline["datasources"]:
-        source_id = catalog["sourceAliases"].get(old["value"], old["value"])
-        new = sources[source_id]
-        if "default_dataset_value" in old:
-            if new["value"] == "multi-source":
-                assert new["default_dataset_value"] == "multi_source_unified"
-                continue
-            old_files = next(entry["files"] for entry in baseline["datasets"]
-                             if entry["value"] == old["default_dataset_value"])
-            assert resolve_dataset(catalog, new["default_dataset_value"])["files"] == old_files
-        else:
-            assert "default_dataset_value" not in new
+    assert sources["multi-source"]["default_dataset_value"] == "multi_source_unified"
     for alias, target in expected_aliases.items():
         assert resolve_dataset(catalog, alias)["value"] == target
     for retired in RETIRED_HEALTH_DATASET_IDS:

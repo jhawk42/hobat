@@ -86,8 +86,10 @@ _REST_CHECK = _Step("otbr-restapi:identity", "otbr-restapi", "network-identity",
 _CLI_FETCH = _collect("otbr-cli", "networkdiag", "fetch-all")
 _SOURCE_UNIFIED = ("otbr_cli_unified", "otbr_restapi_unified", "ha_matter_ws_unified", "mdns_unified")
 _MULTI_UNIFIED = "multi_source_unified"
-_HEALTH = _Step("health:process-all", "health", "process-dataset", "processing",
-                ("health", "process-dataset", "--dataset", "all", "--allow-partial"))
+# Before processing, so that an upgrade has its own result in the log.
+_UPGRADE = _Step("health:upgrade", "health", "migrate", "maintenance",
+                 ("health", "migrate", "--apply", "--json"))
+_HEALTH_ID = "health:process"
 _REPACK = _Step("system:repack", "system", "database repack", "maintenance",
                 ("system", "database", "repack"))
 _PURGE_ID = "health:purge"
@@ -162,7 +164,9 @@ def _steps(settings: SchedulerSettings, maintenance: bool) -> tuple[_Step, ...]:
              *(("--apply",) if settings.device_label_mode == "apply" else ())),
         )
         collection = (*_COLLECTION[:-1], *_THREAD_WATCH, label, _COLLECTION[-1])
-    return (*collection, *unified, _HEALTH, *roster, purge, _REPACK)
+    health = _Step(_HEALTH_ID, "health", "process", "processing",
+                   ("health", "process", "--network", network, "--json"))
+    return (*collection, *unified, _UPGRADE, health, *roster, purge, _REPACK)
 
 
 def _label_result(evidence, result, network, automatic):
@@ -337,7 +341,7 @@ class _CommandEvidence:
             if line == LOCK_ACQUIRED:
                 self.label_acquired = True
                 return
-        if self.step.id in (_PURGE_ID, _ROSTER_ID) and stream == "stdout":
+        if self.step.id in (_PURGE_ID, _ROSTER_ID, _UPGRADE.id) and stream == "stdout":
             encoded = (line + "\n").encode("utf-8")[-_TAIL_BYTES:]
             overflow = len(self.result_stdout) + len(encoded) - _TAIL_BYTES
             if overflow > 0:
@@ -370,13 +374,31 @@ class _CommandEvidence:
             else:
                 self.coverage_truncated = True
 
-    def purge_counts(self) -> dict[str, int] | None:
+    def documents(self):
+        """Yield the JSON objects the command printed, newest first."""
         for line in reversed(bytes(self.result_stdout).splitlines()):
             try:
                 document = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if (isinstance(document, dict) and document.get("command") == "purge"
+            if isinstance(document, dict):
+                yield document
+
+    def upgrade(self) -> dict | None:
+        for document in self.documents():
+            if document.get("operation") == "apply":
+                return {
+                    "from": document.get("sourceSchemaVersion"),
+                    "to": document.get("targetSchemaVersion"),
+                    "upgraded": document.get("outcome") == "applied",
+                    "repack_recommended": document.get("repackRecommended") is True,
+                    "recovery_copies_deleted": document.get("recoveryCopiesDeleted", 0),
+                }
+        return None
+
+    def purge_counts(self) -> dict[str, int] | None:
+        for document in self.documents():
+            if (document.get("command") == "purge"
                     and document.get("dryRun") is False
                     and isinstance(deleted := document.get("deleted"), dict)
                     and all(re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key)
@@ -386,12 +408,8 @@ class _CommandEvidence:
         return None
 
     def roster_counts(self) -> dict[str, int] | None:
-        for line in reversed(bytes(self.result_stdout).splitlines()):
-            try:
-                document = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if (isinstance(document, dict) and document.get("operation") == "roster-sync"
+        for document in self.documents():
+            if (document.get("operation") == "roster-sync"
                     and isinstance(counts := document.get("counts"), dict)
                     and all(type(counts.get(key)) is int for key in _ROSTER_COUNTS)):
                 return {key: counts[key] for key in _ROSTER_COUNTS}
@@ -471,10 +489,12 @@ class _Run:
         dependencies = ()
         if step.id == _MULTI_UNIFIED:
             dependencies = _SOURCE_UNIFIED
-        elif step is _HEALTH:
-            dependencies = (_MULTI_UNIFIED,)
+        elif step.id == _HEALTH_ID:
+            dependencies = (_MULTI_UNIFIED, _UPGRADE.id)
+        elif step.id == _ROSTER_ID:
+            dependencies = (_UPGRADE.id,)
         elif step.id == _PURGE_ID and not self.maintenance:
-            dependencies = (_HEALTH.id,)
+            dependencies = (_HEALTH_ID,)
         elif step is _REPACK:
             if not self.repack_due:
                 return ("not-requested" if self.maintenance else "monthly-not-due"), None
@@ -599,6 +619,10 @@ class _Run:
                 fields["device_label"] = {key: value for key, value in label_fields.items() if value is not None}
             if step.id == _PURGE_ID and outcome == "completed":
                 fields["deleted"] = evidence.purge_counts()
+            if step is _UPGRADE and outcome == "completed":
+                fields["upgrade"] = upgrade = evidence.upgrade()
+                # Mostly empty after deleting the old results, so do not wait for the monthly repack.
+                self.repack_due = self.repack_due or bool(upgrade and upgrade["repack_recommended"])
             if step.id == _ROSTER_ID and outcome == "completed":
                 fields["roster_sync"] = evidence.roster_counts()
             self.results[step.id] = dict(step.identity(), run_cmd=run_cmd, **fields)

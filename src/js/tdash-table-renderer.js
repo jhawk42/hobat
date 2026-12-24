@@ -38,12 +38,12 @@ let _lastFilteredRows = [];
 let _selectedTableRow = null;
 let _tableSort = null;
 let _tableHealthByDeviceId = new Map();
-let _tableHealthObservedAt = "";
+let _tableHealthCheckedAt = "";
 let _tableHealthAvailable = false;
 let _tableHealthColumnsEnabled = false;
 const MORE_INFO_CELL_MAX_LINES = 6;
 const MORE_INFO_CELL_MAX_CHARACTERS = 60;
-const HEALTH_COLUMNS = ["Health Status", "Health Reason", "Health Observed"];
+const HEALTH_COLUMNS = ["Health Status", "Health Reason", "Health Checked"];
 const TABLE_IDENTITY_COLUMN_PRIORITY = [
   "rloc16", 
   "extAddress", 
@@ -54,12 +54,12 @@ const TABLE_IDENTITY_COLUMN_PRIORITY = [
   "id", 
   "ID",
 ];
+const HEALTH_SEVERITY_LABELS = Object.freeze({ problem: "Problem", attention: "Needs attention" });
+const HEALTH_NOT_LISTED = "Not listed";
 const HEALTH_STATUS_SORT_ORDER = Object.freeze({
-  poor: 0,
-  moderate: 1,
-  strong: 2,
-  unknown: 3,
-  "not assessed": 4,
+  problem: 0,
+  "needs attention": 1,
+  "not listed": 2,
 });
 const TABLE_TEXT_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
@@ -121,22 +121,16 @@ export function getTableColumnsForCategory(rows, category) {
   return [...new Set(fields)].filter((field) => rows.some((row) => hasNestedPath(row, field)));
 }
 
-export function setTableHealthFindings(findings = [], observedAt = "", available = false) {
+/** Take the health items in order of importance; a device shows its first one. */
+export function setTableHealthItems(items = [], checkedAt = "", available = false) {
   _tableHealthByDeviceId = new Map();
-  _tableHealthObservedAt = observedAt;
+  _tableHealthCheckedAt = checkedAt;
   _tableHealthAvailable = available === true;
-  const severity = { unknown: 0, strong: 1, moderate: 2, poor: 3 };
-  findings.forEach((finding) => {
-    (finding.deviceIds || []).forEach((deviceId) => {
-      const current = _tableHealthByDeviceId.get(deviceId);
-      if (!current || severity[finding.status] > severity[current.status]) {
-        _tableHealthByDeviceId.set(deviceId, {
-          status: finding.status,
-          reason: finding.title,
-        });
-      }
-    });
-  });
+  items.forEach(({ deviceIds, severity, title }) => deviceIds.forEach((deviceId) => {
+    if (_tableHealthByDeviceId.has(deviceId)) return;
+    _tableHealthByDeviceId.set(deviceId, { status: HEALTH_SEVERITY_LABELS[severity], reason: title });
+  }));
+  _tableColumns = collectColumns(_tableRows);
 }
 
 function healthForRow(row) {
@@ -147,9 +141,9 @@ function healthForRow(row) {
 
 function tableCellValue(row, column) {
   const health = healthForRow(row);
-  if (column === "Health Status") return health?.status ?? "Not assessed";
-  if (column === "Health Reason") return health?.reason ?? "No attributed finding";
-  if (column === "Health Observed") return _tableHealthObservedAt || "Not assessed";
+  if (column === "Health Status") return health?.status ?? HEALTH_NOT_LISTED;
+  if (column === "Health Reason") return health?.reason ?? "";
+  if (column === "Health Checked") return _tableHealthCheckedAt;
   return getColumnValue(row, column);
 }
 
@@ -933,49 +927,7 @@ export function findTableRowByDeviceId(rows, deviceId) {
   return matchingRow;
 }
 
-export function selectTableDeviceById(deviceId) {
-  const row = findTableRowByDeviceId(_lastFilteredRows, deviceId);
-  if (!row) return false;
-  const rowIndex = _lastFilteredRows.indexOf(row);
-  const tbodyEl = document.querySelector("#data-table tbody");
-  const renderedRow = Array.from(tbodyEl?.querySelectorAll("tr") || []).find(
-    (candidate) => Number(candidate.dataset.rowIndex) === rowIndex,
-  );
-  if (!renderedRow) return false;
-  const previous = tbodyEl.querySelector("tr.selected-row");
-  if (previous) previous.classList.remove("selected-row");
-  renderedRow.classList.add("selected-row");
-  renderedRow.tabIndex = -1;
-  renderedRow.focus({ preventScroll: true });
-  _selectedTableRow = row;
-  const details = sortDetailsWithPriority(
-    flattenObjectEntries(row).filter(([key]) => !shouldExcludeDetailPath(key, "table")),
-  );
-  if (details.length === 0) {
-    _selectedTableRow = null;
-    publishDeviceSelection(null, { direct: true });
-    const summaryListEl = document.getElementById("summary-list");
-    if (summaryListEl) summaryListEl.innerHTML = "<li>No details available for selected row.</li>";
-    return false;
-  }
-  const summaryListEl = document.getElementById("summary-list");
-  if (summaryListEl) summaryListEl.innerHTML = "";
-  publishDeviceSelection(row, { direct: true });
-  populateNodeDetailsLists(details);
-  return true;
-}
-
 export function renderTableForDataset(dataset, statusDatasetToken = dataset) {
-  const healthAssessment = dataset.healthAssessment;
-  const hasMatchingHealthAssessment = dataset.entry?.healthEligible === true &&
-    healthAssessment?.datasetId === dataset.entry.value;
-  setTableHealthFindings(
-    hasMatchingHealthAssessment
-      ? (healthAssessment.findingGroups || []).flatMap((group) => group.findings || [])
-      : [],
-    hasMatchingHealthAssessment ? healthAssessment.observedAt : "",
-    hasMatchingHealthAssessment,
-  );
   const rows = dataset.rows;
   const columns = collectColumns(rows);
 

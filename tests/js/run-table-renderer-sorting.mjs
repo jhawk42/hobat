@@ -6,7 +6,7 @@ import {
   setMoreInfoEnabled,
   setTableColumnCategory,
   setTableHealthColumnsEnabled,
-  selectTableDeviceById,
+  setTableHealthItems,
 } from "../../src/js/tdash-table-renderer.js";
 import {
   activateViewStatus,
@@ -222,18 +222,14 @@ const ascendingTimestamps = rowOrder("observedAt");
 headerButton("threadVersion").click();
 const ascendingVersions = rowOrder("threadVersion");
 setTableHealthColumnsEnabled(true);
+setTableHealthItems([
+  {severity: "attention", title: "Keeps changing parent", deviceIds: ["extaddr:0000000000000003"]},
+  {severity: "problem", title: "Offline", deviceIds: ["extaddr:0000000000000002"]},
+], "2026-09-29T00:00:00Z", true);
 renderTableForDataset({
   entry: {healthEligible: true, value: "fixture-dataset"},
   rows: records,
   loadedFiles: ["fixture.json"],
-  healthAssessment: {
-    datasetId: "fixture-dataset",
-    findingGroups: [
-      {findings: [{status: "strong", deviceIds: ["extaddr:0000000000000003"]}]},
-      {findings: [{status: "poor", deviceIds: ["extaddr:0000000000000002"]}]},
-      {findings: [{status: "unknown", deviceIds: ["extaddr:0000000000000001"]}]},
-    ],
-  },
 });
 headerButton("Health Status").click();
 const ascendingHealthStatus = rowOrder("Health Status");
@@ -242,7 +238,7 @@ const descendingHealthStatus = rowOrder("Health Status");
 const identityActionButtons = tbody.children.filter((row) => row.children.some(
   (cell) => cell.children[0]?.classList.contains("table-identity-action"),
 )).length;
-const healthColumns = ["Health Status", "Health Reason", "Health Observed"];
+const healthColumns = ["Health Status", "Health Reason", "Health Checked"];
 const orderingCases = [];
 for (const moreInfo of [false, true]) {
   for (const category of ["all", "identity-list"]) {
@@ -258,7 +254,6 @@ for (const moreInfo of [false, true]) {
         entry: {healthEligible: true, value: "fixture-dataset"},
         rows: [{...records[0], ...fields}],
         loadedFiles: ["fixture.json"],
-        healthAssessment: {datasetId: "fixture-dataset", findingGroups: []},
       });
       setTableColumnCategory(category);
       applyTableFilters();
@@ -388,13 +383,12 @@ const scopedRows = [
 ];
 renderTableForDataset({rows: scopedRows, loadedFiles: ["fixture.json"]});
 headerButton("metric").click();
-assert.equal(selectTableDeviceById("extaddr:1111111111111111"), false);
-assert.equal(selectTableDeviceById("missing"), false);
-assert.equal(selectTableDeviceById("scope-a"), true);
-assert.equal(document.activeElement.classList.contains("selected-row"), true);
+const clickRow = (label) => tbody.children.find((row) => row.children.some(
+  (cell) => cell.textContent === label || cell.children[0]?.textContent === label))?.click();
+clickRow("Scope A");
 assert.equal(selectionEvents.at(-1).detail.record, scopedRows[0]);
 assert.equal(selectionEvents.at(-1).detail.direct, true);
-assert.equal(selectTableDeviceById("scope-b"), true);
+clickRow("Scope B");
 assert.equal(tbody.children.filter(row => row.classList.contains("selected-row")).length, 1);
 assert.equal(selectionEvents.at(-1).detail.record, scopedRows[1]);
 assert.ok(elements.get("details-list").children.length > 0
@@ -404,8 +398,6 @@ const beforeFilterEvents = selectionEvents.length;
 applyTableFilters({preserveSelection: true});
 assert.deepEqual(selectionEvents.slice(beforeFilterEvents).map(event => event.detail.record),
   [null, scopedRows[0]]);
-assert.equal(selectTableDeviceById("scope-b"), false);
-assert.equal(selectTableDeviceById("scope-a"), true);
 selects["search-input"].value = "";
 
 console.log(JSON.stringify({
