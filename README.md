@@ -55,6 +55,11 @@ source .venv/bin/activate
 python3 -m pip install -r requirements.txt -r requirements_test.txt
 ```
 
+For the Bash `td` shortcut, run `source script/py-activate.sh` from the
+repository root. Once loaded, `td` works from other directories. Run `td`
+with no arguments for help. The shortcut uses the repository's `data/`
+directory via `TD_DATA_DIR`; pass `td --datadir DIR COMMAND` to override it.
+
 ## Data Directory
 
 All tools use one effective data directory, resolved in this order:

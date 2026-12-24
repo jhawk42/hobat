@@ -1338,6 +1338,15 @@ class TestMain(unittest.TestCase):
         help_mock.assert_called_once_with()
         self.assertEqual(rc, 0)
 
+    def test_main_missing_command_with_datadir_reports_error(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = td_cli.main(["--datadir", "data"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("the following arguments are required: command", err.getvalue())
+
     def test_main_debug_flag_sets_root_logger_debug(self):
         logging.getLogger().setLevel(logging.INFO)
         with patch.object(td_cli.otbr_cli_router_table, "main", return_value=0):

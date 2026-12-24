@@ -1406,16 +1406,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     # parse_known_args lets option-style args for subordinate modules (--host, --input, etc.)
     # pass through as extras instead of being rejected by the routing-only subparsers.
     parse_err = io.StringIO()
-    with redirect_stderr(parse_err):
-        try:
+    try:
+        with redirect_stderr(parse_err):
             args, extras = parser.parse_known_args(argv_list)
-        except SystemExit as exc:
-            if exc.code != 0 and _print_help_for_typo_or_invalid_command(parser, argv_list):
-                return 0
-            err_text = parse_err.getvalue()
-            if err_text:
-                print(err_text, file=sys.stderr, end="")
-            return exc.code if isinstance(exc.code, int) else 2
+    except SystemExit as exc:
+        if exc.code != 0 and _print_help_for_typo_or_invalid_command(parser, argv_list):
+            return 0
+        err_text = parse_err.getvalue()
+        if err_text:
+            print(err_text, file=sys.stderr, end="")
+        return exc.code if isinstance(exc.code, int) else 2
 
     configure_logging(args, parser)
     if not file_logging_enabled(parser):
