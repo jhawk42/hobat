@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
-# script/bootstrap: install or update Python dependencies in .venv.
+# script/bootstrap: install or update Python dependencies; safe to re-run.
+# Installs into the active virtual environment ($VIRTUAL_ENV), otherwise .venv.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-python=${PYTHON:-python3}
-if [[ ! -x .venv/bin/python ]]; then
-    echo "Creating .venv with $("$python" --version)..."
-    "$python" -m venv .venv
+want=$(<.python-version)
+venv=${VIRTUAL_ENV:-$PWD/.venv}
+
+if [[ ! -x $venv/bin/python ]]; then
+    if command -v uv >/dev/null; then
+        uv venv --python "${PYTHON:-$want}" "$venv"
+    else
+        "${PYTHON:-python3}" -m venv "$venv"
+    fi
 fi
 
-echo "Installing dependencies into .venv ($(.venv/bin/python --version))..."
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install --upgrade -r requirements.txt -r requirements_test.txt
+have=$("$venv/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+if [[ $have != "$(cut -d. -f1,2 <<<"$want")" ]]; then
+    echo "Warning: $venv uses Python $have, but .python-version is $want." >&2
+    echo "Remove $venv and re-run to rebuild it." >&2
+fi
+
+echo "Installing dependencies into $venv (Python $have)..."
+if command -v uv >/dev/null; then
+    uv pip install --python "$venv/bin/python" --upgrade -r requirements.txt -r requirements_test.txt
+else
+    "$venv/bin/python" -m pip install --upgrade pip
+    "$venv/bin/python" -m pip install --upgrade -r requirements.txt -r requirements_test.txt
+fi

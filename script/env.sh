@@ -7,7 +7,13 @@ if [[ -f "$REPO_DIR/script/env.local.sh" ]]; then
     source "$REPO_DIR/script/env.local.sh" || return 1
 fi
 
-. "$REPO_DIR/.venv/bin/activate" || return 1
+# Keep an active environment, such as the devcontainer's; otherwise use .venv.
+venv=${VIRTUAL_ENV:-}
+if [[ -z $venv || ! -f $venv/bin/activate ]]; then
+    venv=$REPO_DIR/.venv
+fi
+. "$venv/bin/activate" || return 1
+unset venv
 
 export TD_DATA_DIR="${TD_DATA_DIR:-$REPO_DIR/data}"
 if [[ -n ${TD_EXT_PAN_ID:-} ]]; then

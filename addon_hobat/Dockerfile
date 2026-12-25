@@ -1,6 +1,7 @@
 
 # Stage 1: Build Python packages on the Home Assistant add-on base
-FROM ghcr.io/home-assistant/base:latest AS builder
+# Alpine 3.24 provides Python 3.14; keep it in step with .python-version.
+FROM ghcr.io/home-assistant/base:3.24 AS builder
 
 # Install system build dependencies
 RUN apk add --no-cache python3 python3-dev gcc musl-dev libffi-dev py3-pip
@@ -15,7 +16,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /tmp/requirements.txt
 
 # Stage 2: Home Assistant add-on runtime stage
-FROM ghcr.io/home-assistant/base:latest
+FROM ghcr.io/home-assistant/base:3.24
 
 ARG BUILD_VERSION=0.1.0
 LABEL \

@@ -34,7 +34,8 @@ Flow](doc/codebase_webpage_web_server_data_flow.md), [CLI Reference](doc/help_td
 
 ## Requirements
 
-- Python 3.11 or newer. Also tested on Python 3.14. Tested on Debian.
+- Python 3.11 or newer. Development and tests use the version in
+  `.python-version` (3.14), as do the Docker images. Tested on Debian.
 - Dependencies from `requirements.txt`.
 - An OTBR instance for live OTBR collection for `otbr-cli` and `otbr-restapi` collection.
 - Optional Home Assistant Matter Server for `ha-matter-ws` collection.
@@ -57,8 +58,11 @@ source script/env.sh
 `script/setup` runs `script/bootstrap`, creates `data/`, and creates a personal,
 git-ignored `script/env.local.sh` if it is missing. Put personal values such as
 `TD_EXT_PAN_ID` there; `script/env.sh` loads it first. Re-run
-`script/bootstrap` when requirements change; set `PYTHON` to choose the
-interpreter used to create `.venv`.
+`script/bootstrap` when requirements change. It installs into the active virtual
+environment (`VIRTUAL_ENV`), otherwise `.venv`, and uses `uv` when available.
+A new environment uses `.python-version` with `uv`, otherwise `PYTHON` or
+`python3`. The devcontainer keeps its own environment in
+`/home/vscode/.local/hobat-venv`, so the repository's `.venv` stays with the host.
 
 The activated shell provides a `td` shortcut that works from any directory.
 Run `td` with no arguments for help. It uses `TD_DATA_DIR`, which defaults to

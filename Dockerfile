@@ -1,5 +1,6 @@
 
 # Stage 1: Build stage for Python packages
+# Alpine 3.24 provides Python 3.14; keep it in step with .python-version.
 FROM alpine:3.24 AS builder
 
 # Install system build dependencies
