@@ -3227,7 +3227,7 @@ def _resolve_action_cost_factor(parser: argparse.ArgumentParser) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Start the Thread Network Topology Dashboard web server.",
+        description="Hobat Web Server - Thread mesh dashboard",
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true",

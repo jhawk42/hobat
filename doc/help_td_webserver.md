@@ -6,7 +6,7 @@ usage: python3 -m td_webserver [-h] [--verbose] [--debug]
                                [--datadir DATADIR] [--disable-device-actions]
                                [--disable-device-reset]
 
-Start the Thread Network Topology Dashboard web server.
+Hobat Web Server - Thread mesh dashboard
 
 If the requested port is already in use, startup logs an error naming the host
 and port, suggests a different `--port`, and exits with status 1 without a

@@ -588,7 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="td_cli",
-        description="Thread Network Topology Dashboard CLI",
+        description="Hobat CLI - Thread mesh tools",
         formatter_class=TDHelpFormatter,
     )
 

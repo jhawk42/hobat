@@ -1,6 +1,6 @@
 # td_cli — Command Reference
 
-Thread Network Topology Dashboard CLI.
+Hobat CLI - Thread mesh tools
 
 Run from the project root with:
 
