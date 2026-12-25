@@ -47,18 +47,22 @@ Optional operator-managed inputs in data directory include:
 - `td-static-extaddr-device-label.json` (Hobat can fill it in; see [Device Labels](#device-labels))
 
 
-Install development and test dependencies from the repository root:
+Set up a fresh clone from the repository root:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r requirements.txt -r requirements_test.txt
+script/setup
+source script/env.sh
 ```
 
-For the Bash `td` shortcut, run `source script/py-activate.sh` from the
-repository root. Once loaded, `td` works from other directories. Run `td`
-with no arguments for help. The shortcut uses the repository's `data/`
-directory via `TD_DATA_DIR`; pass `td --datadir DIR COMMAND` to override it.
+`script/setup` runs `script/bootstrap`, creates `data/`, and creates a personal,
+git-ignored `script/env.local.sh` if it is missing. Put personal values such as
+`TD_EXT_PAN_ID` there; `script/env.sh` loads it first. Re-run
+`script/bootstrap` when requirements change; set `PYTHON` to choose the
+interpreter used to create `.venv`.
+
+The activated shell provides a `td` shortcut that works from any directory.
+Run `td` with no arguments for help. It uses `TD_DATA_DIR`, which defaults to
+the repository's `data/`; pass `td --datadir DIR COMMAND` to override it.
 
 ## Data Directory
 

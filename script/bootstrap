@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# script/bootstrap: install or update Python dependencies in .venv.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+python=${PYTHON:-python3}
+if [[ ! -x .venv/bin/python ]]; then
+    echo "Creating .venv with $("$python" --version)..."
+    "$python" -m venv .venv
+fi
+
+echo "Installing dependencies into .venv ($(.venv/bin/python --version))..."
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install --upgrade -r requirements.txt -r requirements_test.txt

@@ -100,6 +100,10 @@ docker-compose.*.local.yml
 
 script/*
 !script/build_dataset_catalog.py
+!script/bootstrap
+!script/setup
+!script/env.sh
+!script/td_cmd.sh
 downloads/
 plan/
 data/
