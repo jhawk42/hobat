@@ -21,7 +21,10 @@
 	"customizations": {
 		"vscode": {
 			"settings": {
-				"python.defaultInterpreterPath": "/home/vscode/.local/hobat-venv/bin/python"
+				"python.defaultInterpreterPath": "/home/vscode/.local/hobat-venv/bin/python",
+				// remoteEnv already puts the container environment first; don't activate the host's .venv.
+				"python-envs.terminal.autoActivationType": "off",
+				"python.terminal.activateEnvironment": false
 			}
 		}
 	},
