@@ -131,12 +131,12 @@ class TDHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
 # type: ignore[type-arg]
 def _add_otbr_cli_commands(subparsers: argparse._SubParsersAction) -> None:
-    """Build the flattened otbr-cli and mdns command trees."""
+    """Build the flattened otbr-cli command tree."""
 
     # otbr-cli
     otbr_cli_p = subparsers.add_parser(
         "otbr-cli",
-        help="Scan otbr-cli commands",
+        help="Collect from OTBR using ot-ctl",
         formatter_class=TDHelpFormatter,
     )
     otbr_cli_sub = otbr_cli_p.add_subparsers(
@@ -274,10 +274,13 @@ def _add_otbr_cli_commands(subparsers: argparse._SubParsersAction) -> None:
         help="Enable one child ping after networkdiag diagnostic policies receive no response",
     )
 
-    # mdns
+# type: ignore[type-arg]
+def _add_mdns_commands(subparsers: argparse._SubParsersAction) -> None:
+    """Build the mDNS command tree."""
+
     mdns_p = subparsers.add_parser(
         "mdns",
-        help="Scan Thread-related mDNS scopes",
+        help="Discover Thread-related devices from local LAN mDNS scopes",
     )
     mdns_p.add_argument(
         "mdns_scope",
@@ -323,7 +326,7 @@ def _add_otbr_restapi_commands(subparsers: argparse._SubParsersAction) -> None:
 
     # otbr-restapi
     restapi_p = subparsers.add_parser(
-        "otbr-restapi", help="Query otbr-restapi sub commands"
+        "otbr-restapi", help="Query OTBR over its REST API"
     )
 
     # Pass-through global options forwarded to otbr_restapi_cli before the resource name
@@ -402,17 +405,22 @@ def _add_otbr_restapi_commands(subparsers: argparse._SubParsersAction) -> None:
 
 # type: ignore[type-arg]
 def _add_process_commands(subparsers: argparse._SubParsersAction) -> None:
-    """Build routing-only processing commands."""
+    """Register the routing-only Eve processing command."""
 
     # Remaining args are captured as extras via parse_known_args and forwarded to eve_process.main().
     subparsers.add_parser(
         "process-eve",
-        help="Parse and enhance an Eve Thread layout file",
+        help="Convert an Eve Thread layout export",
         add_help=False,
     )
+
+
+def _add_health_commands(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
     health = subparsers.add_parser(
         "health",
-        help="Show network health, or run a health command",
+        help="View and manage network health",
     )
     td_health_cli.add_result_options(health)
     health_commands = health.add_subparsers(dest="health_command", required=False)
@@ -466,7 +474,7 @@ def _add_ha_matter_ws_commands(subparsers: argparse._SubParsersAction) -> None:
     matter = subparsers.add_parser(
         "ha-matter-ws",
         help="Collect snapshots from Home Assistant Matter Server",
-        description="Collect snapshots from Home Assistant Matter Server",
+        description="Collect from Home Assistant Matter Server",
     )
     matter.add_argument("--host", default=None)
     matter.add_argument("--port", type=int, default=None)
@@ -536,7 +544,7 @@ def _add_thread_watch_commands(subparsers: argparse._SubParsersAction) -> None:
     thread_watch = subparsers.add_parser(
         "thread-watch",
         help="Collect a bounded Thread Watch devices inventory",
-        description="Collect a bounded Thread Watch devices inventory",
+        description="Collect Thread Watch devices inventory",
     )
     thread_watch.add_argument("--host", default=None)
     thread_watch.add_argument("--port", default=None)
@@ -566,16 +574,36 @@ def _add_merge_commands(subparsers: argparse._SubParsersAction) -> None:
 
     # Remaining args are captured as extras via parse_known_args and forwarded to subordinate module main().
     subparsers.add_parser(
-        "unify-dataset",
-        help="Materialize a source-primary Unified dataset using cached inputs only",
-        add_help=False,
-    )
-    subparsers.add_parser(
         "merge-dataset",
-        aliases=["merge-data"],
-        help="Merge Thread (otbr-cli, otbr-restapi, eve, mdns) sources into one cache file",
+        help="Combine cached topology files into one snapshot",
+        description="Merge Thread (otbr-cli, otbr-restapi, eve, mdns) sources into one cache file",
         add_help=False,
     )
+
+
+def _add_unify_dataset_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    subparsers.add_parser(
+        "unify-dataset",
+        help="Build a Unified dataset from cached inputs",
+        add_help=False,
+    )
+
+
+def _add_source_probe_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    subparsers.add_parser(
+        "source-probe",
+        help="Run a fresh, bounded live source preflight without using cached evidence",
+        add_help=False,
+    )
+
+
+def _add_device_label_command(
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
     subparsers.add_parser(
         "device-label",
         help="Maintain, read, or edit the device label map",
@@ -625,20 +653,24 @@ def build_parser() -> argparse.ArgumentParser:
         title="These are the common commands",
     )
 
+    _add_mdns_commands(subparsers)
     _add_otbr_cli_commands(subparsers)
     _add_otbr_restapi_commands(subparsers)
     _add_ha_matter_ws_commands(subparsers)
     _add_thread_watch_commands(subparsers)
     _add_process_commands(subparsers)
-    _add_system_commands(subparsers)
     _add_merge_commands(subparsers)
-    subparsers.add_parser(
-        "source-probe", add_help=False,
-        help="Run a fresh, bounded live source preflight without using cached evidence",
-    )
+    _add_unify_dataset_command(subparsers)
+    _add_health_commands(subparsers)
+    _add_source_probe_command(subparsers)
+    _add_device_label_command(subparsers)
+    _add_system_commands(subparsers)
 
     # --- hand-crafted "Commands usage:" epilog ---
     parser.epilog = """Commands usage:
+    mdns
+        usage: td_cli mdns [-h] [--browse-timeout SECONDS] [--haptcp] [--mattertcpsupported] [SCOPE]
+
     otbr-cli
         usage: td_cli otbr-cli [-h] {thread-network-info,router-table,meshdiag,networkdiag,device,topology} ...
 
@@ -651,28 +683,26 @@ def build_parser() -> argparse.ArgumentParser:
     thread-watch
         usage: td_cli thread-watch [-h] {devices} ...
 
-    mdns
-        usage: td_cli mdns [-h] [--browse-timeout SECONDS] [--haptcp] [--mattertcpsupported] [SCOPE]
-
     process-eve
         usage: td_cli process-eve [-h] ...
-
-    health
-        usage: td_cli health [-h] [--changes] [--night YYYY-MM-DD] [--network NETWORK_ID] [--json]
-                             {process,roster,migrate,purge} ...
-
-    system
-        usage: td_cli system [-h] backups {create,restore} ...
-
-    source-probe
-        usage: td_cli source-probe [-h] --source {otbr-cli,otbr-restapi,ha-matter-ws,thread-watch} [--json]
 
     merge-dataset
         usage: td_cli merge-dataset [-h] ...
 
+    unify-dataset
+        usage: td_cli unify-dataset [-h] ...
+
+    health
+        usage: td_cli health [-h] [--changes] [--network NETWORK_ID] [--json] {process,roster,migrate,purge} ...
+
+    source-probe
+        usage: td_cli source-probe [-h] --source {otbr-cli,otbr-restapi,ha-matter-ws,thread-watch} [--json]
+        
     device-label
         usage: td_cli device-label [-h] ...
-
+        
+    system
+        usage: td_cli system [-h] {backups,device,database,scheduler} ...
 """
 
     # Expose subparsers so dispatch() can print targeted help
@@ -1336,7 +1366,7 @@ def _dispatch_merge(
     args: argparse.Namespace, extra_args: list[str], parser: argparse.ArgumentParser
 ) -> int:
     del parser
-    if args.command in ("merge-dataset", "merge-data"):
+    if args.command in ("merge-dataset"):
         command_main = merge_dataset.main
         module_name = "merge_dataset.main"
     else:
@@ -1377,7 +1407,6 @@ _FAMILY_DISPATCHERS = {
     "health": _dispatch_health,
     "system": _dispatch_system,
     "merge-dataset": _dispatch_merge,
-    "merge-data": _dispatch_merge,
     "device-label": _dispatch_merge,
 }
 
