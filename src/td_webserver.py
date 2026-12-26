@@ -115,6 +115,7 @@ from td_const import (
     OTBR_CLI_NETWORKDIAG_FETCH_ALL_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NEIGHBORS_FILENAME,
     OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME,
+    OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME,
     OTBR_CLI_ROUTER_TABLE_FILENAME,
     OTBR_CLI_THREAD_NETWORK_INFO_FILENAME,
     OTBR_RESTAPI_ACTIONS_LIST_FILENAME,
@@ -282,6 +283,13 @@ def _build_file_action_map(default_max_age_s: int) -> dict[str, FileAction]:
         OTBR_CLI_NETWORKDIAG_MULTICAST_NETWORK_FILENAME: FileAction(
             max_age_s=default_max_age_s,
             action=["otbr-cli", "networkdiag", "multicast-network"],
+            action_cost_s=30,
+            force_async=True,
+            supports_checkpoint=True,
+        ),
+        OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME: FileAction(
+            max_age_s=default_max_age_s,
+            action=["otbr-cli", "networkdiag", "multicast-nodes"],
             action_cost_s=30,
             force_async=True,
             supports_checkpoint=True,

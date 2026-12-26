@@ -54,7 +54,7 @@ uses vendored vis-network; dashboard table sorting is application-owned.
 
 | File | Responsibility |
 |---|---|
-| `td_cli.py` | Dispatcher for `otbr-cli`, `otbr-restapi`, `ha-matter-ws`, `thread-watch`, `mdns`, `process-eve`, `unify-dataset`, `source-probe`, `health`, `system`, `merge-dataset`/`merge-data`, and `device-label` |
+| `td_cli.py` | Dispatcher for `otbr-cli`, `otbr-restapi`, `ha-matter-ws`, `thread-watch`, `mdns`, `process-eve`, `unify-dataset`, `source-probe`, `health`, `system`, `merge-dataset`, and `device-label` |
 | `td_unified_dataset.py` | Cache-only Unified source-primary assembly and catalog-owned four-primary composition with original raw authority/lineage, one outer lock, report-last publication/recovery, verified generation reads, and CLI |
 | `td_webserver.py` | aiohttp application, dataset catalog, source capabilities, file action registry, HTTP caching, jobs, scheduler, health, device-action, and device-label APIs |
 | [td_scheduler.py](../src/td_scheduler.py), `td_scheduler_lock.py` | Scheduler settings, local-calendar slots, process ownership, and durable run claims |

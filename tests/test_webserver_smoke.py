@@ -279,6 +279,60 @@ class TestSmokePath_B_ShortCostRegen(SmokeTestBase):
 class TestSmokePath_C_LongCost202(SmokeTestBase):
     """Path C: force_async=True (or cost > threshold) → immediate 202 + job_id."""
 
+    async def test_multicast_actions_refresh_independently(self) -> None:
+        nodes, ftd = "multicast-nodes", "multicast-network"
+        app = _make_app(self.data_dir)
+
+        def filename(command):
+            return f"td-otbr-cli-networkdiag-{command}.json"
+
+        async def handle(command, cache_control=""):
+            return await td_webserver.handle_data_api(
+                _make_request(filename(command), app, cache_control=cache_control)
+            )
+
+        async def collect(args, data_dir, **_kwargs):
+            (data_dir / filename(args[-1])).write_bytes(b"[]")
+            return 0
+
+        (self.data_dir / filename(ftd)).write_bytes(b"[]")
+        (self.data_dir / filename(f"{nodes}.partial")).write_bytes(b"[]")
+        cache_only = "only-if-cached, max-age=31536000"
+        with patch.object(td_webserver, "run_td_cli", side_effect=collect) as run:
+            with self.assertRaises(td_webserver.aiohttp.web.HTTPNotFound):
+                await handle(nodes, cache_only)
+            self.assertEqual((await handle(f"{nodes}.partial", cache_only)).status, 200)
+            self.assertEqual((await handle(ftd)).status, 200)
+            run.assert_not_awaited()
+
+            started = await handle(nodes)
+            self.assertEqual(started.status, 202)
+            await asyncio.gather(*list(td_webserver._background_tasks))
+            job = td_webserver._job_registry[json.loads(started.text)["job_id"]]
+            self.assertEqual(job.status, td_webserver.JOB_STATUS_DONE)
+            self.assertEqual((await handle(nodes, cache_only)).status, 200)
+            self.assertEqual([call.args[0] for call in run.await_args_list], [
+                ["otbr-cli", "networkdiag", nodes],
+            ])
+
+            run.reset_mock()
+            self.assertEqual((await handle(nodes, "no-cache")).status, 202)
+            self.assertEqual((await handle(ftd, "no-cache")).status, 202)
+            await asyncio.gather(*list(td_webserver._background_tasks))
+            self.assertCountEqual([call.args[0] for call in run.await_args_list], [
+                ["otbr-cli", "networkdiag", nodes], ["otbr-cli", "networkdiag", ftd],
+            ])
+
+            run.side_effect = None
+            run.return_value = 5
+            failed = await handle(nodes, "no-cache")
+            self.assertEqual(failed.status, 202)
+            await asyncio.gather(*list(td_webserver._background_tasks))
+            job = td_webserver._job_registry[json.loads(failed.text)["job_id"]]
+            self.assertEqual(job.status, td_webserver.JOB_STATUS_ERROR)
+            self.assertEqual(job.detail, "td_cli exit code 5")
+            self.assertEqual((await handle(nodes, cache_only)).status, 200)
+
     async def test_meshdiag_topology_returns_202_with_full_outer_deadline(self) -> None:
         filename = "td-otbr-cli-meshdiag-topology.json"
         observed_timeouts = []

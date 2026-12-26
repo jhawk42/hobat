@@ -52,7 +52,9 @@ def test_cached_adaptor_outputs_preserve_contract(node_json) -> None:
     baseline = REPO_ROOT / "tests" / "fixtures" / "adaptor_output_baseline.json"
     expected = json.loads(baseline.read_text(encoding="utf-8"))
     for entry in load_dataset_catalog()["datasets"]:
-        if "unified" in entry and all(
+        if ("unified" in entry or entry["value"] in {
+            "otbr_cli_diagnostics_nodes_multicast", "otbr_cli_mesh_diagnostics_multicast",
+        }) and all(
             (REPO_ROOT / "data" / filename).is_file() for filename in entry["files"]
         ):
             expected[entry["value"]] = expected["otbr_restapi_topology"]

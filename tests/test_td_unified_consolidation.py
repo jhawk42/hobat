@@ -118,7 +118,7 @@ def test_selector_rollout_keeps_explicit_recipes_and_fast_same_source_workflows(
     from td_dataset_catalog import load_dataset_catalog, resolve_dataset
 
     catalog = load_dataset_catalog()
-    assert len(catalog["datasets"]) == 44
+    assert len(catalog["datasets"]) == 46
     by_id = {entry["value"]: entry for entry in catalog["datasets"]}
     assert {
         source["value"]: source["primary_dataset_value"]
@@ -135,7 +135,7 @@ def test_selector_rollout_keeps_explicit_recipes_and_fast_same_source_workflows(
         source["value"]: source["default_dataset_value"]
         for source in catalog["datasources"] if "default_dataset_value" in source
     } == {
-        "otbr-cli": "otbr_cli_mesh_ftd",
+        "otbr-cli": "otbr_cli_mesh_diagnostics_multicast",
         "otbr-restapi": "otbr_restapi_devices_diagnostics_list",
         "ha-matter-ws": "ha_matter_ws_matter_topology",
         "multi-source": "multi_source_unified",
@@ -148,7 +148,7 @@ def test_selector_rollout_keeps_explicit_recipes_and_fast_same_source_workflows(
     assert {value for value in retired if by_id[value].get("selectable", True) is False} == retired
     for value in retired:
         assert resolve_dataset(catalog, value) == by_id[value]
-    assert sum(entry.get("selectable", True) for entry in by_id.values()) == 40
+    assert sum(entry.get("selectable", True) for entry in by_id.values()) == 42
     for pending in ("multi_source_merged",):
         assert by_id[pending].get("selectable", True)
     for source in catalog["datasources"]:

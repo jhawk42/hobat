@@ -37,6 +37,124 @@ import {
 } from "../../src/js/tdash-filters.js";
 import { findTableRowByDeviceId } from "../../src/js/tdash-table-renderer.js";
 
+{
+  const nodesEntry = DATASET_REGISTRY.find((item) => item.value === "otbr_cli_diagnostics_nodes_multicast");
+  const combinedEntry = DATASET_REGISTRY.find((item) => item.value === "otbr_cli_mesh_diagnostics_multicast");
+  const router = { extAddress: "0123456789abcde1", rloc16: "0x1000", role: "router", isRouter: true };
+  const child = { extAddress: "0123456789abcde2", rloc16: "0x1001", role: "child" };
+  const other = { extAddress: "0123456789abcde3", rloc16: child.rloc16, role: "child" };
+  const ftd = [{ ...router, children: [{ rloc16: child.rloc16, linkQuality: 2 }] }, child];
+  const nodes = [{ ...router, rloc16: "0x1400", children: [], route: {} }, other];
+  const render = (entry, rawFiles) => {
+    const { rows } = buildDatasetRows(entry, rawFiles);
+    return { rows, ...runAdaptor({ entry, rawFiles, rows }) };
+  };
+  const standalone = render(nodesEntry, [nodes]);
+  assert.equal(standalone.nodeData.length, 2);
+  assert.equal(standalone.rawByIdForDetails.get("0x1400").extAddress, router.extAddress);
+  assert.ok(standalone.edgeData.every((edge) => edge.baseHidden));
+
+  const combined = render(combinedEntry, [ftd, nodes]);
+  assert.equal(combined.rows.length, 3);
+  assert.equal(combined.nodeData.length, 3);
+  const ids = new Map([...combined.rawByIdForDetails].map(([id, row]) => [row.extAddress, id]));
+  assert.equal(ids.size, 3);
+  const visible = combined.edgeData.filter((edge) => !edge.baseHidden);
+  assert.equal(visible.length, 1);
+  assert.deepEqual([visible[0].from, visible[0].to], [ids.get(router.extAddress), ids.get(child.extAddress)]);
+  assert.equal(combined.rawByIdForDetails.get(ids.get(router.extAddress)).children.length, 1);
+  const missingFtd = render(combinedEntry, [null, nodes]);
+  assert.equal(missingFtd.nodeData.length, 2);
+  assert.ok(missingFtd.edgeData.every((edge) => edge.baseHidden));
+}
+
+{
+  const combinedEntry = DATASET_REGISTRY.find((item) => item.value === "otbr_cli_mesh_diagnostics_multicast");
+  const [ftdFile, nodesFile] = combinedEntry.files;
+  const routerA = { extAddress: "0123456789abcda1", rloc16: "0x1000", role: "router", isRouter: true };
+  const childC = { extAddress: "0123456789abcdc1", rloc16: "0x1001", role: "child" };
+  const routerB = { extAddress: "0123456789abcdb1", rloc16: "0x2000", role: "router", isRouter: true };
+  const childD = { extAddress: "0123456789abcdd1", rloc16: "0x2001", role: "child" };
+  const ftd = [{
+    ...routerA,
+    children: [{ rloc16: childC.rloc16, linkQuality: 3 }],
+    route: { routeData: [{ rloc16: routerB.rloc16, linkQualityIn: 3, linkQualityOut: 3 }] },
+  }];
+  const render = (nodes, fileCaptureTimes) => {
+    const rawFiles = [ftd, nodes];
+    const { rows } = buildDatasetRows(combinedEntry, rawFiles);
+    const result = runAdaptor({ entry: combinedEntry, rawFiles, rows, fileCaptureTimes });
+    const ids = new Map([...result.rawByIdForDetails]
+      .filter(([, row]) => row.extAddress)
+      .map(([id, row]) => [row.extAddress, id]));
+    const edges = result.edgeData.filter((edge) => !edge.baseHidden);
+    const edgeBetween = (from, to) => edges.find((edge) => (
+      new Set([edge.from, edge.to]).has(from) && new Set([edge.from, edge.to]).has(to)
+    ));
+    return { result, ids, edges, edgeBetween };
+  };
+  const nodes = [routerA, childC, routerB, childD];
+  const within = { [ftdFile]: 0, [nodesFile]: 29 * 60 * 1000 };
+  const outside = { [ftdFile]: 0, [nodesFile]: 31 * 60 * 1000 };
+
+  const relaxed = render(nodes, within);
+  const id = (row) => relaxed.ids.get(row.extAddress);
+  assert.equal(relaxed.result.nodeData.length, 4);
+  assert.ok(relaxed.result.nodeData.every((node) => !String(node.id).startsWith("ftd:")));
+  assert.equal(relaxed.edgeBetween(id(routerA), id(childC)).parentInferredFromRloc16, undefined);
+  assert.ok(relaxed.edgeBetween(id(routerA), id(routerB)));
+  assert.equal(relaxed.edgeBetween(id(routerB), id(childD)).parentInferredFromRloc16, true);
+
+  for (const times of [outside, {}]) {
+    const strict = render(nodes, times);
+    const sid = (row) => strict.ids.get(row.extAddress);
+    const placeholders = strict.result.nodeData.filter((node) => String(node.id).startsWith("ftd:rloc16:"));
+    assert.deepEqual(placeholders.map((node) => node.id).sort(), ["ftd:rloc16:0x1001", "ftd:rloc16:0x2000"]);
+    assert.equal(strict.edgeBetween(sid(routerA), sid(routerB)), undefined);
+    assert.equal(strict.edgeBetween(sid(routerA), sid(childC)).parentInferredFromRloc16, true);
+    assert.equal(strict.edgeBetween(sid(routerB), sid(childD)).parentInferredFromRloc16, true);
+  }
+
+  const otherB = { extAddress: "0123456789abcde9", rloc16: routerB.rloc16, role: "router", isRouter: true };
+  const ambiguous = render([...nodes, otherB], within);
+  assert.ok(ambiguous.result.nodeData.some((node) => node.id === "ftd:rloc16:0x2000"));
+  assert.ok(ambiguous.edges.every((edge) => ![edge.from, edge.to].includes(ambiguous.ids.get(childD.extAddress))));
+
+  const meshFile = combinedEntry.optionalFiles[0];
+  const meshdiag = [
+    { ...routerA, isBorderRouter: true, isLeader: false, leaderEvidence: "explicit", totalLink3: 1, totalLink2: 0,
+      totalLink1: 0, totalLinks: 1, route: { routeData: [{ rloc16: "0x3000" }] }, children: [{ rloc16: "0x1002" }] },
+    { ...routerB, isBorderRouter: false, isLeader: true, leaderEvidence: "explicit", totalLink3: 1 },
+    { ...routerB, extAddress: "0123456789abcdf1", rloc16: "0x3000", isBorderRouter: true },
+    { ...childC, rloc16: "0x1400", isBorderRouter: true },
+  ];
+  const brNodes = [{ ...routerA, isLeader: true }, childC, { ...routerB, isBorderRouter: true, role: "border router" }, childD];
+  const overlay = (meshAt, auxiliaryFiles = { [meshFile]: meshdiag }) => {
+    const rawFiles = [ftd, brNodes];
+    const { rows } = buildDatasetRows(combinedEntry, rawFiles);
+    const result = runAdaptor({ entry: combinedEntry, rawFiles, rows, auxiliaryFiles,
+      fileCaptureTimes: { ...within, [meshFile]: meshAt } });
+    const byExt = (ext) => [...result.nodeMap.values()].find((node) => node.extAddress === ext);
+    return { result, byExt };
+  };
+  const baseline = overlay(0, {});
+  const applied = overlay(15 * 60 * 1000);
+  assert.equal(applied.result.nodeData.length, baseline.result.nodeData.length);
+  assert.equal(applied.result.edgeData.length, baseline.result.edgeData.length);
+  const a = applied.byExt(routerA.extAddress);
+  const b = applied.byExt(routerB.extAddress);
+  assert.deepEqual([a.isBorderRouter, a.role, a.isLeader, a.totalLink3], [true, "border router", false, 1]);
+  assert.deepEqual([b.isBorderRouter, b.role, b.isLeader], [false, "router", true]);
+  assert.deepEqual(b._merge_conflicts.find((c) => c.path === "isBorderRouter"),
+    { path: "isBorderRouter", current: false, incoming: true });
+  assert.equal(applied.result.rawByIdForDetails.get(a.id).leaderEvidence, "explicit");
+  assert.notEqual(applied.byExt(childC.extAddress).isBorderRouter, true);
+  // Meshdiag must be within the window of both multicast captures.
+  for (const late of [overlay(45 * 60 * 1000), overlay(Number.NaN)]) {
+    assert.equal(late.byExt(routerA.extAddress).isBorderRouter, baseline.byExt(routerA.extAddress).isBorderRouter);
+    assert.equal(late.byExt(routerB.extAddress).isBorderRouter, true);
+  }
+}
 
 function entry(overrides = {}) {
   return {
@@ -254,6 +372,9 @@ for (const [patch, message] of [
   [{ mergeStrategy: "invalid" }, /unknown merge strategy/],
   [{ adaptor: "invalid" }, /unknown adaptor/],
   [{ mergeRowExtractors: [] }, /one merge row extractor per file/],
+  [{ optionalFiles: [] }, /invalid optionalFiles/],
+  [{ optionalFiles: [servedCatalog.datasets[0].files[0]] }, /invalid optionalFiles/],
+  [{ optionalFiles: ["td-unknown.json"] }, /invalid optionalFiles/],
 ]) {
   const invalid = { ...servedCatalog, datasets: [{ ...servedCatalog.datasets[0], ...patch }] };
   assert.throws(() => validateDatasetCatalog(invalid), message);

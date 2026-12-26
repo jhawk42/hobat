@@ -1879,7 +1879,7 @@ def test_td_cli_device_ping_failure_output_has_no_banner(monkeypatch, capsys) ->
 def test_td_cli_family_help_path(capsys) -> None:
     assert td_cli.main(["ha-matter-ws"]) == 0
     output = capsys.readouterr().out
-    assert "Collect snapshots from Home Assistant Matter Server" in output
+    assert "Collect from Home Assistant Matter Server" in output
     assert "mesh-diagnostics" in output
 
 

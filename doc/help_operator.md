@@ -135,6 +135,30 @@ uses a bundled snapshot if the catalog request fails. After editing the manifest
 regenerate the bundled fallback with `python3 script/build_dataset_catalog.py`
 and restart the server. Health field ranks remain derived from the unchanged
 `rosterPolicy`, so existing health observation policy digests remain valid.
+A dataset's `optionalFiles` are fetched with its required files under the same
+cache rules, but they never merge into rows and a missing one does not make the
+dataset incomplete.
+
+Under **OTBR CLI → Fast**, **Network Diagnostics (multicast nodes)** shows
+responders to the verified `ff33` All Thread Nodes query. A missing response
+does not mean that a device is offline. **Network Diagnostics (multicast
+FTD)** shows the `ff03` snapshot, which can include the route and Child Table
+evidence reported by routers. **Network Diagnostics (multicast FTD and
+nodes)** reads both snapshots and combines matching devices. FTD child and
+route entries identify peers only by RLOC16, so they attach to a device seen
+only in the nodes snapshot only when both files were captured within 30
+minutes of each other. Otherwise they stay as separate relationship-only
+nodes. Refresh both snapshots back to back to get one node per device. A child
+without a reported parent is linked to the router encoded in its own RLOC16
+when that router is in the same nodes snapshot; these links have no link
+quality. When `td-otbr-cli-meshdiag-topology.json` is cached within 30
+minutes of both multicast snapshots, the combined view also applies it to
+routers that match by extended address and RLOC16. Meshdiag's border router
+and leader flags replace the multicast values, and its LQ3/LQ2/LQ1 link counts
+are added. A disagreement is kept as an `isBorderRouter` merge conflict.
+Meshdiag adds no devices or links. The Table and Thread Network views keep the
+multicast row values. Use **Cache Only** to inspect existing snapshots without collection.
+The combined view expects caches from the same Thread network.
 
 The per-router OTBR CLI meshdiag table collectors automatically send one
 bounded two-attempt ICMPv6 probe to the queried router only after a table

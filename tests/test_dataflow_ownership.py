@@ -50,7 +50,8 @@ ALIAS_OWNERS = {
 def test_canonical_catalog_aliases_and_preserved_recipes(node_json):
     catalog = load_dataset_catalog()
     expected_ids = (
-        "otbr_cli_mesh", "otbr_cli_diagnostics_ftd_multicast", "otbr_cli_mesh_ftd",
+        "otbr_cli_mesh", "otbr_cli_diagnostics_ftd_multicast", "otbr_cli_diagnostics_nodes_multicast",
+        "otbr_cli_mesh_diagnostics_multicast", "otbr_cli_mesh_ftd",
         "otbr_cli_mesh_ftd_tables_mdns", "otbr_cli_mesh_neighbors", "otbr_cli_mesh_children",
         "otbr_cli_diagnostics_fetch", "otbr_cli_topology", "otbr_cli_topology_mdns", "otbr_cli_router_table",
         "otbr_restapi_diagnostics_list", "otbr_restapi_devices_list", "otbr_restapi_devices_diagnostics_list",
@@ -116,7 +117,10 @@ def test_canonical_catalog_aliases_and_preserved_recipes(node_json):
     lambda c: c["datasources"][0].update(default_dataset_value="mdns_thread"),
     lambda c: c["datasources"][0].update(primary_dataset_value="missing"),
     lambda c: c["datasources"][0].update(primary_dataset_value="mdns_thread"),
-    lambda c: next(d for d in c["datasets"] if d["value"] == "otbr_cli_mesh_ftd").update(selectable=False),
+    lambda c: next(d for d in c["datasets"] if d["value"] == "otbr_cli_mesh_diagnostics_multicast").update(selectable=False),
+    lambda c: c["datasets"][0].update(optionalFiles=[]),
+    lambda c: c["datasets"][0].update(optionalFiles=["td-unknown.json"]),
+    lambda c: c["datasets"][0].update(optionalFiles=[c["datasets"][0]["files"][0]]),
 ])
 def test_catalog_additive_contracts_reject_invalid_values_in_both_runtimes(mutation, node_run):
     catalog = load_dataset_catalog()

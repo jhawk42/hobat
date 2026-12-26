@@ -133,6 +133,13 @@ export function validateDatasetRegistry(registry, vocabulary = DATASET_CATALOG_F
     entry.files.forEach((file) => {
       if (!knownFiles.has(file)) throw new Error(`Dataset ${label} references unknown file: ${file}`);
     });
+    if (entry.optionalFiles !== undefined && (
+      !Array.isArray(entry.optionalFiles) || entry.optionalFiles.length === 0
+      || new Set(entry.optionalFiles).size !== entry.optionalFiles.length
+      || entry.optionalFiles.some((file) => !knownFiles.has(file) || entry.files.includes(file))
+    )) {
+      throw new Error(`Dataset ${label} has invalid optionalFiles.`);
+    }
     if (!mergeStrategies.has(entry.mergeStrategy)) {
       throw new Error(`Dataset ${label} has unknown merge strategy: ${entry.mergeStrategy}`);
     }

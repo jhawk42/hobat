@@ -207,7 +207,7 @@ for arbitrary unlabeled secrets in unrelated third-party output.
 | `system` | Create or restore data-directory backups or run a bounded host ping |
 | `source-probe` | Run a fresh live readiness probe for one supported collector source |
 | `unify-dataset` | Materialize a declared source-primary product using cached inputs only |
-| `merge-dataset` (`merge-data`) | Merge Thread (otbr-cli, otbr-restapi, eve, mdns) sources into one cache file; `merge-data` is a compatibility alias |
+| `merge-dataset` | Merge Thread (otbr-cli, otbr-restapi, eve, mdns) sources into one cache file |
 | `device-label` | Fill in and maintain device labels from cached files, read or edit one label, or import labels from a file |
 
 ---
@@ -776,8 +776,10 @@ OTBR or Matter device actions.
 ### `merge-dataset`
 
 ```text
-td_cli {merge-dataset,merge-data} ...
+td_cli merge-dataset ...
 ```
+
+Replace the former `merge-data` alias with `merge-dataset` in scripts.
 
 ### `device-label`
 

@@ -16,6 +16,7 @@ from td_const import (
     HA_MATTER_WS_THREAD_BORDER_ROUTERS_FILENAME,
     MDNS_SCOPES_BR_FILENAME,
     OTBR_CLI_MESHDIAG_TOPOLOGY_FILENAME,
+    OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME,
     THREAD_WATCH_DEVICES_FILENAME,
 )
 import td_source_capabilities
@@ -355,7 +356,10 @@ def test_otbr_cli_probe_rejects_failed_or_invalid_responses(
     assert asyncio.run(td_source_capabilities._probe_otbr_cli()) == expected
 
 
-def test_cached_evidence_skips_that_source_probe_and_never_writes_files() -> None:
+@pytest.mark.parametrize("filename", (
+    OTBR_CLI_MESHDIAG_TOPOLOGY_FILENAME, OTBR_CLI_NETWORKDIAG_MULTICAST_NODES_FILENAME,
+))
+def test_cached_evidence_skips_that_source_probe_and_never_writes_files(filename: str) -> None:
     calls: list[str] = []
 
     async def probe(source: str) -> str | None:
@@ -364,7 +368,7 @@ def test_cached_evidence_skips_that_source_probe_and_never_writes_files() -> Non
 
     with tempfile.TemporaryDirectory() as directory:
         data_dir = Path(directory)
-        (data_dir / OTBR_CLI_MESHDIAG_TOPOLOGY_FILENAME).write_text("[]", encoding="utf-8")
+        (data_dir / filename).write_text("[]", encoding="utf-8")
         before = {path.name: path.read_bytes() for path in data_dir.iterdir()}
         service = SourceCapabilityService(
             probes={
@@ -376,6 +380,7 @@ def test_cached_evidence_skips_that_source_probe_and_never_writes_files() -> Non
         result = asyncio.run(service.capabilities(data_dir))
 
         assert result["sources"]["otbr-cli"]["state"] == "cached"
+        assert result["files"][filename] == {"cached": True, "source": "otbr-cli"}
         assert "otbr-cli" not in calls
         assert result["sources"]["otbr-restapi"]["state"] == "live"
         assert result["sources"]["ha-matter-ws"]["state"] == "live"

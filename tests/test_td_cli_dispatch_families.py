@@ -90,11 +90,6 @@ def test_mdns_without_scope_prints_help_without_browsing(capsys):
             ["--input", "source.json"],
         ),
         (
-            ["merge-data", "--input", "source.json"],
-            "merge_dataset",
-            ["--input", "source.json"],
-        ),
-        (
             ["device-label", "--input", "topology.json"],
             "device_label",
             ["--input", "topology.json"],
@@ -113,6 +108,14 @@ def test_family_forwarding_matrix(argv, module_name, expected_argv):
 
     module_main.assert_called_once_with(expected_argv)
     assert rc == 7
+
+
+def test_removed_merge_data_alias_is_rejected(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        _dispatch(["merge-data", "--input", "source.json"])
+
+    assert exc_info.value.code == 2
+    assert "invalid choice: 'merge-data'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

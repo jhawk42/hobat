@@ -189,6 +189,14 @@ def validate_dataset_catalog(raw: dict, *, historical: bool = False) -> None:
             for file in files
         ):
             raise HealthManifestError(f"Invalid catalog files for {label}")
+        optional_files = entry.get("optionalFiles")
+        if optional_files is not None and (
+            not isinstance(optional_files, list) or not optional_files
+            or len(set(map(str, optional_files))) != len(optional_files)
+            or any(not isinstance(file, str) or file not in vocabulary["knownFiles"] or file in files
+                   for file in optional_files)
+        ):
+            raise HealthManifestError(f"Invalid optionalFiles for {label}")
         for key, name in (("mergeStrategy", "mergeStrategies"), ("rowExtractor", "rowExtractors"),
                           ("adaptor", "adaptors"), ("defaultPhysicsProfile", "physicsProfiles")):
             if entry.get(key) not in vocabulary[name]:

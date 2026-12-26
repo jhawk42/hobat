@@ -21,7 +21,7 @@ import {
   addEdge, buildEdgeTitle, buildNodeHoverLabel, groupIsolatedUnknownNodes, buildVisNodeData, buildNodeLabelFont,
   lqStyleFromField, lqStyleFromAvgLqi, lqStyleFromLinkMargin
 } from './tdash-topology-utils.js';
-import { isPlaceholderOmrAddress } from './tdash-device-fields.js';
+import { getDeviceIdentityKeys, isPlaceholderOmrAddress } from './tdash-device-fields.js';
 import {
   createAdaptorModel,
   createAdaptorModelFromResult,
@@ -54,6 +54,9 @@ const FILE_NETWORKDIAG_FETCH_ALL      = 'td-otbr-cli-networkdiag-fetch-all.json'
 
 const FILE_NETWORKDIAG_MULTICAST = 'td-otbr-cli-networkdiag-multicast-network.json';
 
+const FILE_NETWORKDIAG_MULTICAST_NODES = 'td-otbr-cli-networkdiag-multicast-nodes.json';
+const COMBINED_MULTICAST_DATASET = 'otbr_cli_mesh_diagnostics_multicast';
+
 const FILE_ROUTER_NEIGHBORTABLES = 'td-otbr-cli-meshdiag-router-neighbortables.json';
 
 const FILE_ROUTER_CHILDTABLES    = 'td-otbr-cli-meshdiag-router-childtables.json';
@@ -64,6 +67,7 @@ const FILE_RESTAPI_MESH_DIAGNOSTICS_FETCH_ALL = 'td-otbr-restapi-mesh-diagnostic
 
 const MESHDIAG_PRIMARY_FILES = new Set([
   FILE_MESHDIAG, FILE_NETWORKDIAG_FETCH_ALL, FILE_NETWORKDIAG_MULTICAST,
+  FILE_NETWORKDIAG_MULTICAST_NODES,
   FILE_ROUTER_NEIGHBORTABLES, FILE_ROUTER_CHILDTABLES,
   FILE_RESTAPI_DIAGNOSTICS,
 ]);
@@ -121,7 +125,9 @@ function registerDiagnosticRow(node, index, prefix, byId, upsertNode) {
   upsertNode(uid, node, { source: 'networkdiagnostic', shape: NODE_SHAPES.router, color: NODE_COLORS.router });
 }
 
-function addOtbrRouteDataEdges(node, fromId, source, { ensureNode, nodeMap, edgeMap, edgeData }) {
+function addOtbrRouteDataEdges(node, fromId, source, {
+  ensureNode, nodeMap, edgeMap, edgeData, resolveDiagnosticEndpoint,
+}) {
   const routeData = Array.isArray(node.route?.routeData) ? node.route.routeData : [];
   const routeCategories = getOtbrRouteCategories(node);
   if (routeCategories.length === 0) return routeData.length > 0;
@@ -129,8 +135,10 @@ function addOtbrRouteDataEdges(node, fromId, source, { ensureNode, nodeMap, edge
   routeData.forEach((route) => {
     const toRloc16 = toText(route.rloc16);
     if (!toRloc16) return;
+    const endpointId = resolveDiagnosticEndpoint ? resolveDiagnosticEndpoint(route) : toRloc16;
+    if (resolveDiagnosticEndpoint && (!endpointId || endpointId === fromId)) return;
     const toId = ensureNode(
-      toRloc16,
+      endpointId,
       { rloc16: toRloc16, id: toRloc16, device_label: toRloc16 },
       { source, shape: NODE_SHAPES.router, color: NODE_COLORS.router }
     );
@@ -149,10 +157,14 @@ function addOtbrRouteDataEdges(node, fromId, source, { ensureNode, nodeMap, edge
 
 function addDiagnosticChildEdges(node, fromId, source, {
   findRouterChildMetrics, upsertNode, nodeMap, edgeMap, edgeData, routerIdsWithChildren,
+  resolveDiagnosticEndpoint,
 }) {
   (normalizeRelationshipOwner(node).children || []).forEach((rawChild, ci) => {
     const child = normalizeRelationshipRecord(rawChild);
-    const childId = toText(child.rloc16) || `${fromId}-child-${ci + 1}`;
+    const childId = resolveDiagnosticEndpoint
+      ? resolveDiagnosticEndpoint(child, `${fromId}-child-${ci + 1}`)
+      : toText(child.rloc16) || `${fromId}-child-${ci + 1}`;
+    if (resolveDiagnosticEndpoint && (!childId || childId === fromId)) return;
     const supplementary = findRouterChildMetrics(node.rloc16, child);
     const metrics = mergeRelationshipMetrics(child, supplementary);
     const linkMargin = metrics.linkMargin;
@@ -161,7 +173,7 @@ function addDiagnosticChildEdges(node, fromId, source, {
     const lqStyle = Number.isFinite(childLq)
       ? lqStyleFromAvgLqi(childLq, 3)
       : (Number.isFinite(linkMargin) ? lqStyleFromLinkMargin(linkMargin) : {});
-    upsertNode(childId, {
+    if (!resolveDiagnosticEndpoint || !nodeMap.has(childId)) upsertNode(childId, {
       device_label: toText(child.deviceLabel) || toText(child.device_label),
       rloc16: toText(child.rloc16),
       extaddr: getCanonicalExtaddr(child),
@@ -361,10 +373,183 @@ function enrichSupplementaryDetails(record, { omrToNodeId, extaddrToNodeId, rawB
   rawByIdForDetails.set(nodeId, mergeForDisplay(record, existing));
 }
 
-export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
+function indexMulticastIdentity(index, key, id) {
+  if (!index.has(key)) index.set(key, id);
+  else if (index.get(key) !== id) index.set(key, null);
+}
+
+function rloc16Number(text) {
+  const match = /^(?:0x)?([0-9a-f]{1,4})$/i.exec(toText(text));
+  return match ? Number.parseInt(match[1], 16) : null;
+}
+
+// Both captures must finish within this window before RLOC16-only FTD
+// references may target devices seen only in the nodes snapshot.
+export const COMBINED_MULTICAST_CAPTURE_WINDOW_MS = 30 * 60 * 1000;
+
+function capturesAreContemporaneous(fileCaptureTimes) {
+  const ftdAt = fileCaptureTimes?.[FILE_NETWORKDIAG_MULTICAST];
+  const nodesAt = fileCaptureTimes?.[FILE_NETWORKDIAG_MULTICAST_NODES];
+  return Number.isFinite(ftdAt) && Number.isFinite(nodesAt)
+    && Math.abs(ftdAt - nodesAt) <= COMBINED_MULTICAST_CAPTURE_WINDOW_MS;
+}
+
+function registerCombinedMulticastRows(rows, ftdRows, nodesRows, relaxLocators, byId, upsertNode) {
+  const ftdIdentity = new Map();
+  const strongIdentity = new Map();
+  const ftdLocator = new Map();
+
+  rows.forEach((row, index) => {
+    const keys = getDeviceIdentityKeys(row);
+    const preferredId = keys[0] || `responder:${index}`;
+    const id = byId.has(preferredId) ? `responder:${index}` : preferredId;
+    byId.set(id, row);
+    upsertNode(id, { ...row, extaddr: getCanonicalExtaddr(row), device_label: row.deviceLabel }, {
+      source: 'networkdiagnostic',
+      shape: toText(row.role).toLowerCase() === 'child' ? NODE_SHAPES.child : NODE_SHAPES.router,
+      color: NODE_COLORS.router,
+    });
+    for (const key of new Set([...keys, ...(row._merge_identity_keys ?? [])])) {
+      if (row._source_files?.includes(FILE_NETWORKDIAG_MULTICAST)) {
+        indexMulticastIdentity(ftdIdentity, key, id);
+      }
+      if (!key.startsWith('rloc16:')) indexMulticastIdentity(strongIdentity, key, id);
+    }
+  });
+
+  const ftdSources = ftdRows.map((row) => {
+    const keys = getDeviceIdentityKeys(row);
+    const key = keys.find((candidate) => ftdIdentity.has(candidate));
+    const id = ftdIdentity.get(key) ?? null;
+    const locator = getCanonicalRloc16(row);
+    if (locator) indexMulticastIdentity(ftdLocator, locator, id);
+    return [row, id];
+  });
+
+  // RLOC16s are only unambiguous within one snapshot.
+  const nodesLocator = new Map();
+  const nodesChildren = [];
+  nodesRows.forEach((row) => {
+    const locator = rloc16Number(getCanonicalRloc16(row));
+    const extKey = getDeviceIdentityKeys(row).find((key) => key.startsWith('extAddress:'));
+    const id = (extKey && strongIdentity.get(extKey)) || null;
+    if (locator === null) return;
+    indexMulticastIdentity(nodesLocator, locator, id);
+    if (id && (locator & 0x3ff) !== 0) nodesChildren.push([locator, id]);
+  });
+
+  function resolveDiagnosticEndpoint(record, fallback) {
+    const locator = getCanonicalRloc16(record);
+    const extKey = getDeviceIdentityKeys(record).find((key) => key.startsWith('extAddress:'));
+    if (extKey && strongIdentity.has(extKey)) return strongIdentity.get(extKey);
+    if (extKey) return `ftd:${extKey}`;
+    // An FTD locator targets a nodes-only observation only for contemporaneous captures.
+    if (ftdLocator.has(locator)) return ftdLocator.get(locator);
+    const nodesId = relaxLocators ? nodesLocator.get(rloc16Number(locator)) : null;
+    if (nodesId) return nodesId;
+    return locator ? `ftd:rloc16:${locator}` : fallback;
+  }
+
+  const parentForNodesChild = (locator) => nodesLocator.get(locator & 0xfc00) || null;
+  const idForExtAddress = (record) => {
+    const extKey = getDeviceIdentityKeys(record).find((key) => key.startsWith('extAddress:'));
+    return (extKey && strongIdentity.get(extKey)) || null;
+  };
+
+  return { ftdSources, resolveDiagnosticEndpoint, nodesChildren, parentForNodesChild, idForExtAddress };
+}
+
+function meshdiagIsContemporaneous(fileCaptureTimes) {
+  const meshdiagAt = fileCaptureTimes?.[FILE_MESHDIAG];
+  return Number.isFinite(meshdiagAt)
+    && [FILE_NETWORKDIAG_MULTICAST, FILE_NETWORKDIAG_MULTICAST_NODES].every((filename) => {
+      const capturedAt = fileCaptureTimes?.[filename];
+      return Number.isFinite(capturedAt)
+        && Math.abs(meshdiagAt - capturedAt) <= COMBINED_MULTICAST_CAPTURE_WINDOW_MS;
+    });
+}
+
+const MESHDIAG_OVERLAY_FIELDS = [
+  'links1', 'links2', 'links3', 'totalLink1', 'totalLink2', 'totalLink3', 'totalLinks',
+  'isBorderRouter', 'isLeader', 'leaderEvidence',
+];
+
+// Meshdiag router flags take precedence over multicast-derived ones; it never adds nodes or links.
+function applyMeshdiagRouterOverlay(meshdiagRows, combinedMulticast, { nodeMap, upsertNode }) {
+  const overlays = new Map();
+  meshdiagRows.forEach((row) => {
+    if (!isPlainObject(row)) return;
+    const id = combinedMulticast.idForExtAddress(row);
+    const existing = id ? nodeMap.get(id) : null;
+    const rloc16 = rloc16Number(getCanonicalRloc16(row));
+    if (!existing || rloc16 === null || rloc16 !== rloc16Number(existing.rloc16)) return;
+
+    const overlay = Object.fromEntries(MESHDIAG_OVERLAY_FIELDS
+      .filter((field) => row[field] !== undefined)
+      .map((field) => [field, row[field]]));
+    const { isBorderRouter: _br, ...metrics } = overlay;
+    upsertNode(id, metrics, { source: 'meshdiag', shape: existing.shape, color: existing.color });
+    const node = { ...nodeMap.get(id) };
+
+    if (typeof row.isBorderRouter === 'boolean') {
+      if (typeof node.isBorderRouter === 'boolean' && node.isBorderRouter !== row.isBorderRouter) {
+        node._merge_conflicts = [...(node._merge_conflicts ?? []),
+          { path: 'isBorderRouter', current: row.isBorderRouter, incoming: node.isBorderRouter }];
+      }
+      node.isBorderRouter = row.isBorderRouter;
+      if (row.isBorderRouter) {
+        node.role = 'border router';
+        node.type = 'border router';
+      } else {
+        if (node.role === 'border router') node.role = 'router';
+        if (node.type === 'border router') node.type = 'router';
+      }
+      overlay.role = node.role;
+      overlay.type = node.type;
+      node.color = row.isBorderRouter ? NODE_COLORS.borderRouter
+        : node.shape === NODE_SHAPES.child ? NODE_COLORS.child : NODE_COLORS.router;
+    }
+    if (typeof row.isLeader === 'boolean') node.isLeader = row.isLeader;
+    if (row.leaderEvidence !== undefined) node.leaderEvidence = row.leaderEvidence;
+    node._source_files = [...new Set([...(node._source_files ?? []), FILE_MESHDIAG])];
+    nodeMap.set(id, node);
+    overlays.set(id, overlay);
+  });
+  return overlays;
+}
+
+// A child's RLOC16 encodes its parent router, so link unparented nodes-snapshot children.
+function addRloc16ParentEdges(combinedMulticast, { nodeMap, edgeMap, edgeData, routerIdsWithChildren }) {
+  const parented = new Set();
+  edgeData.forEach((edge) => {
+    // Merged edges keep their first direction, so mark both endpoints.
+    if (edge.isParentChild === true && !edge.baseHidden) {
+      parented.add(edge.from);
+      parented.add(edge.to);
+    }
+  });
+  combinedMulticast.nodesChildren.forEach(([locator, childId]) => {
+    if (parented.has(childId)) return;
+    const parentId = combinedMulticast.parentForNodesChild(locator);
+    if (!parentId || parentId === childId || !nodeMap.has(parentId)) return;
+    addEdge(edgeMap, edgeData, parentId, childId, {
+      dashes: false,
+      isParentChild: true,
+      parentInferredFromRloc16: true,
+      ...buildEdgeEndpointTitles(nodeMap.get(parentId), nodeMap.get(childId), parentId, childId),
+      linkCategories: [EDGE_CATEGORY_DEFAULT_CHILDREN],
+    });
+    routerIdsWithChildren.add(parentId);
+    parented.add(childId);
+  });
+}
+
+export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = [], entry, context = {}) {
+  const combined = entry?.value === COMBINED_MULTICAST_DATASET;
   const meshdiag = asArray(fileMap.get(FILE_MESHDIAG));
   const networkDiag = asArray(
     fileMap.get(FILE_NETWORKDIAG_FETCH_ALL) ?? fileMap.get(FILE_NETWORKDIAG_MULTICAST)
+      ?? (combined ? undefined : fileMap.get(FILE_NETWORKDIAG_MULTICAST_NODES))
   );
   const routerNeighborTables = asArray(fileMap.get(FILE_ROUTER_NEIGHBORTABLES));
   const routerChildTables = asArray(fileMap.get(FILE_ROUTER_CHILDTABLES));
@@ -529,9 +714,21 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
     registerMeshdiagRow(node, index, { meshdiagById, meshIdToUnifiedId, upsertNode });
   });
 
-  networkDiag.forEach((node, index) => {
-    registerDiagnosticRow(node, index, 'netdiag-node', networkDiagById, upsertNode);
-  });
+  const combinedMulticast = combined
+    ? registerCombinedMulticastRows(
+      mergedRows,
+      networkDiag,
+      asArray(fileMap.get(FILE_NETWORKDIAG_MULTICAST_NODES)),
+      capturesAreContemporaneous(context.fileCaptureTimes),
+      networkDiagById,
+      upsertNode,
+    )
+    : null;
+  if (!combinedMulticast) {
+    networkDiag.forEach((node, index) => {
+      registerDiagnosticRow(node, index, 'netdiag-node', networkDiagById, upsertNode);
+    });
+  }
 
   restApiDiagnostics.forEach((node, index) => {
     registerDiagnosticRow(node, index, 'restapi-node', restApiById, upsertNode);
@@ -585,6 +782,7 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
   const relationshipContext = {
     ensureNode, upsertNode, nodeMap, edgeMap, edgeData, routerIdsWithChildren,
     findRouterChildMetrics, meshIdToUnifiedId,
+    resolveDiagnosticEndpoint: combinedMulticast?.resolveDiagnosticEndpoint,
   };
 
   for (const node of meshdiag) {
@@ -603,11 +801,14 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
     addRestMeshChildEdges(node, fromId, restMeshRow, relationshipContext);
   }
 
-  for (const node of networkDiag) {
-    const fromId = chooseNodeId(node, 'netdiag-parent', 0);
+  const diagnosticSources = combinedMulticast?.ftdSources
+    ?? networkDiag.map((node) => [node, chooseNodeId(node, 'netdiag-parent', 0)]);
+  for (const [node, fromId] of diagnosticSources) {
+    if (!fromId) continue;
     addDiagnosticChildEdges(node, fromId, 'networkdiagnostic', relationshipContext);
     addOtbrRouteDataEdges(node, fromId, 'networkdiagnostic', relationshipContext);
   }
+  if (combinedMulticast) addRloc16ParentEdges(combinedMulticast, relationshipContext);
 
   restApiDiagnostics.forEach((node) => {
     const fromId = chooseNodeId(node, 'restapi-parent', 0);
@@ -616,7 +817,12 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
     addRestDiagnosticChildEdges(node, fromId, relationshipContext);
   });
 
-  applyMergedRowLabels(nodeMap, mergedRows);
+  if (!combined) applyMergedRowLabels(nodeMap, mergedRows);
+  // Runs after every edge pass so no later upsert can re-resolve the meshdiag flags.
+  const meshdiagOverlays = combinedMulticast && meshdiagIsContemporaneous(context.fileCaptureTimes)
+    ? applyMeshdiagRouterOverlay(asArray(context.auxiliaryFiles?.[FILE_MESHDIAG]), combinedMulticast,
+      { nodeMap, upsertNode })
+    : new Map();
   const nodeData = buildVisNodeData(nodeMap, routerIdsWithChildren, routerNeighborByRloc16, buildLabel, routerChildByRloc16);
 
   const rawByIdForDetails = new Map();
@@ -624,7 +830,8 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
     const m = meshdiagById.get(id) || {};
     const n = networkDiagById.get(id) || {};
     const r = restApiById.get(id) || {};
-    rawByIdForDetails.set(id, mergeForDisplay(mergeForDisplay(m, n), r));
+    const detail = mergeForDisplay(mergeForDisplay(m, n), r);
+    rawByIdForDetails.set(id, meshdiagOverlays.has(id) ? { ...detail, ...meshdiagOverlays.get(id) } : detail);
   });
 
   // Merge supplementary files (non-primary fileMap entries, e.g. mdns) into rawByIdForDetails.
@@ -652,8 +859,8 @@ export function adaptMeshdiagNetworkdiag(fileMap, mergedRows = []) {
   }
 
   const sourceNames = [];
-  if (meshdiag.length > 0) sourceNames.push('meshdiag');
-  if (networkDiag.length > 0) sourceNames.push('networkdiagnostic');
+  if (meshdiag.length > 0 || meshdiagOverlays.size > 0) sourceNames.push('meshdiag');
+  if (networkDiagById.size > 0) sourceNames.push('networkdiagnostic');
   if (routerNeighborTables.length > 0) sourceNames.push('routerneighbortables');
   if (routerChildTables.length > 0) sourceNames.push('routerchildtables');
   if (restApiDiagnostics.length > 0) sourceNames.push('restapi');

@@ -73,6 +73,7 @@ const _PROGRESSIVE_ROLLOUT_FILES = new Set([
   "td-otbr-cli-meshdiag-router-childtables.json",
   "td-otbr-cli-networkdiag-fetch-all.json",
   "td-otbr-cli-networkdiag-multicast-network.json",
+  "td-otbr-cli-networkdiag-multicast-nodes.json",
   "td-otbr-restapi-devices-fetch.json",
   "td-otbr-restapi-diagnostics-fetch-all.json",
   "td-otbr-restapi-mesh-diagnostics-fetch-all.json",
@@ -205,7 +206,8 @@ export const MERGE_STRATEGY_HANDLERS = Object.freeze({
 
 export function getDatasetAuxiliaryFiles(entry) {
   if (entry?.unified) return [];
-  if (!["otbr-cli", "otbr-restapi"].includes(entry?.source)) return [];
+  const optionalFiles = Array.isArray(entry?.optionalFiles) ? entry.optionalFiles : [];
+  if (!["otbr-cli", "otbr-restapi"].includes(entry?.source)) return [...optionalFiles];
   const profiles = getDatasetCatalog().healthProfiles ?? {};
   const profileNames = entry.healthProfile && profiles[entry.healthProfile]
     ? [entry.healthProfile]
@@ -213,6 +215,7 @@ export function getDatasetAuxiliaryFiles(entry) {
   const identityFiles = new Set(profileNames
     .map((name) => profiles[name]?.identityFile)
     .filter((filename) => typeof filename === "string" && filename));
+  optionalFiles.forEach((filename) => identityFiles.add(filename));
   return [...identityFiles].filter((filename) => !(entry.files ?? []).includes(filename));
 }
 
@@ -1114,6 +1117,10 @@ export async function loadDataset(entryValue, options = {}) {
     loadedFiles: assembled.loadedFiles,
     fetchDurationMs,
     fileLastModifiedAt: oldestLastModifiedAt,
+    fileCaptureTimes: Object.fromEntries([...loadedFiles, ...loadedAuxiliaryFiles].flatMap((filename) => {
+      const capturedAt = fileMaxAgeCache.get(filename)?.lastModifiedAt;
+      return Number.isFinite(capturedAt) ? [[filename, capturedAt]] : [];
+    })),
     isPartial: failedFiles.length > 0 || materializationStates.includes("partial"),
     ...(entry.unified ? {
       materializationState: materializationStates.includes("partial") ? "partial" : "complete",

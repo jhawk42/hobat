@@ -423,6 +423,46 @@
     },
     {
       "source": "otbr-cli",
+      "value": "otbr_cli_diagnostics_nodes_multicast",
+      "label": "Network Diagnostics (multicast nodes)",
+      "group": "Fast",
+      "files": [
+        "td-otbr-cli-networkdiag-multicast-nodes.json"
+      ],
+      "mergeStrategy": "none",
+      "rowExtractor": "raw-array",
+      "adaptor": "meshdiag-networkdiag",
+      "defaultPhysicsProfile": "mesh-compact",
+      "topologyMode": "meshdiag-networkdiag",
+      "defaultView": "topology",
+      "defaultLinkFilter": "default_links",
+      "estimateActionCostSecs": 30,
+      "healthEligible": false
+    },
+    {
+      "source": "otbr-cli",
+      "value": "otbr_cli_mesh_diagnostics_multicast",
+      "label": "Mesh + Diagnostics (multicast)",
+      "group": "Versatile: more time",
+      "files": [
+        "td-otbr-cli-networkdiag-multicast-network.json",
+        "td-otbr-cli-networkdiag-multicast-nodes.json"
+      ],
+      "optionalFiles": [
+        "td-otbr-cli-meshdiag-topology.json"
+      ],
+      "mergeStrategy": "by-identity",
+      "rowExtractor": "raw-array",
+      "adaptor": "meshdiag-networkdiag",
+      "defaultPhysicsProfile": "mesh-compact",
+      "topologyMode": "meshdiag-networkdiag",
+      "defaultView": "topology",
+      "defaultLinkFilter": "default_links",
+      "estimateActionCostSecs": 60,
+      "healthEligible": false
+    },
+    {
+      "source": "otbr-cli",
       "value": "otbr_cli_mesh_ftd",
       "label": "Mesh + FTD Diagnostics",
       "group": "Versatile: more time",
@@ -2824,7 +2864,7 @@
     {
       "value": "otbr-cli",
       "label": "otbr-cli",
-      "default_dataset_value": "otbr_cli_mesh_ftd",
+      "default_dataset_value": "otbr_cli_mesh_diagnostics_multicast",
       "primary_dataset_value": "otbr_cli_unified"
     },
     {
@@ -2986,6 +3026,7 @@
       "td-otbr-cli-unified.network.json",
       "td-otbr-cli-thread-network-info.json",
       "td-otbr-cli-networkdiag-multicast-neighbors.json",
+      "td-otbr-cli-networkdiag-multicast-nodes.json",
       "td-otbr-cli-meshdiag-router-childip6.json",
       "td-otbr-cli-bbr.json",
       "td-otbr-restapi-unified.json",

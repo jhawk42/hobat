@@ -152,6 +152,8 @@ try {
     assertHeaders(calls, [{}, {}, {}]);
     assert.equal(loaded, dataset.currentDataset);
     assert.equal(loaded.fileLastModifiedAt, Date.parse(dates[2]));
+    assert.deepEqual(loaded.fileCaptureTimes,
+      Object.fromEntries(files.map((file, index) => [file, Date.parse(dates[index])])));
     assert.equal(loaded.isPartial, false);
     assert.deepEqual(loaded.loadedFiles, REQUIRED);
     assert.deepEqual(Object.keys(loaded.auxiliaryFiles), [AUXILIARY]);
@@ -195,6 +197,7 @@ try {
       : url.endsWith(AUXILIARY) ? { "Last-Modified": "Mon, 28 Sep 2026 00:00:00 GMT" } : {});
     const loaded = await finish(dataset.loadDataset(ENTRY.value));
     assert.ok(Number.isNaN(loaded.fileLastModifiedAt));
+    assert.deepEqual(loaded.fileCaptureTimes, { [AUXILIARY]: Date.parse("Mon, 28 Sep 2026 00:00:00 GMT") });
     const calls = cachedFetch();
     await finish(dataset.loadDataset(ENTRY.value));
     assertHeaders(calls, [{ "Cache-Control": "max-age=0" }, {}, { "Cache-Control": "max-age=0" }]);
@@ -632,6 +635,68 @@ try {
     } finally {
       console.warn = originalWarn;
     }
+  }
+  {
+    const dataset = await freshModule();
+    const standalone = DATASET_REGISTRY.find((item) => item.value === "otbr_cli_diagnostics_nodes_multicast");
+    const combined = DATASET_REGISTRY.find((item) => item.value === "otbr_cli_mesh_diagnostics_multicast");
+    const [ftdFile, nodesFile] = combined.files;
+    const checkpoint = nodesFile.replace(/\.json$/, ".partial.json");
+    let reads = 0, polls = 0;
+    const calls = mockFetch(({ url }) => {
+      if (url.endsWith(AUXILIARY)) return response({ networkName: "Characterization" });
+      if (url.endsWith(checkpoint)) return response(row("preview"));
+      if (url === "/api/job/multicast") return response(++polls === 1 ? {
+        status: "running", checkpoint_is_newer_than_final: true,
+        checkpoint_filename: checkpoint, checkpoint_last_modified: 1,
+      } : { status: "done" });
+      assert.ok(url.endsWith(nodesFile));
+      return ++reads === 1 ? response({ job_id: "multicast", filename: nodesFile }, {}, 202)
+        : response(row("final"));
+    });
+    const sessionId = dataset.startFetchSession();
+    const accepted = await finish(dataset.loadDataset(standalone.value, { sessionId, onFileReady() {} }));
+    assert.equal(accepted.fetchMetrics.checkpointUpdateCount, 1);
+    assert.equal(accepted.rows[0].name, "final");
+    assert.equal(accepted.isPartial, false);
+    assert.deepEqual(calls.filter(({ url }) => url.endsWith(nodesFile)).at(-1).headers,
+      { "Cache-Control": `only-if-cached, max-age=${CACHE_ONLY_SECONDS}` });
+    dataset.endFetchSession(sessionId);
+
+    for (const first of [ftdFile, nodesFile]) {
+      const pending = deferred();
+      const calls = mockFetch(({ url }) => {
+        if (url.endsWith(AUXILIARY)) return response({ networkName: "Characterization" });
+        return url.endsWith(first) ? response(row("one")) : pending.promise;
+      });
+      const combinedSession = dataset.startFetchSession();
+      const loading = dataset.loadDataset(combined.value, { sessionId: combinedSession, onFileReady() {} });
+      await flush();
+      assert.equal(dataset.currentDataset.isPartial, true);
+      assert.deepEqual(dataset.currentDataset.loadedFiles, [first]);
+      pending.resolve(response({}, {}, 404));
+      assert.equal(await finish(loading), null);
+      assert.equal(dataset.currentDataset, accepted);
+      assert.deepEqual(calls.map(({ url }) => url),
+        [...combined.files, AUXILIARY, ...combined.optionalFiles].map((file) => `/api/data/${file}`));
+      dataset.endFetchSession(combinedSession);
+    }
+    // A missing optional file neither blocks nor marks the dataset partial.
+    const [meshFile] = combined.optionalFiles;
+    mockFetch(({ url }) => {
+      if (url.endsWith(meshFile)) return response({}, {}, 404);
+      if (url.endsWith(AUXILIARY)) return response({ networkName: "Characterization" });
+      return response(row("both"), { "Last-Modified": "Wed, 30 Sep 2026 00:00:00 GMT" });
+    });
+    const withoutMesh = await finish(dataset.loadDataset(combined.value));
+    assert.equal(withoutMesh.isPartial, false);
+    assert.deepEqual(withoutMesh.loadedFiles, combined.files);
+    assert.equal(Object.hasOwn(withoutMesh.auxiliaryFiles, meshFile), false);
+    mockFetch(({ url }) => response(url.endsWith(meshFile) ? [] : url.endsWith(AUXILIARY)
+      ? { networkName: "Characterization" } : row("both"), { "Last-Modified": "Wed, 30 Sep 2026 00:00:00 GMT" }));
+    const withMesh = await finish(dataset.loadDataset(combined.value));
+    assert.deepEqual(withMesh.auxiliaryFiles[meshFile], []);
+    assert.equal(withMesh.fileCaptureTimes[meshFile], Date.parse("Wed, 30 Sep 2026 00:00:00 GMT"));
   }
   console.log(JSON.stringify({ scenarioCount, requestCount, controlledTimers: true }));
 } finally {

@@ -23,7 +23,7 @@ function buildFileMap(fileNames, rawFiles) {
 
 export const ADAPTOR_HANDLERS = Object.freeze({
   'unified': adaptUnified,
-  'meshdiag-networkdiag': (fileMap, rows) => adaptMeshdiagNetworkdiag(fileMap, rows),
+  'meshdiag-networkdiag': adaptMeshdiagNetworkdiag,
   'merged-detailed': (fileMap) => adaptMergedDetailed(fileMap),
   'eve-enhanced': (fileMap) => adaptEve(fileMap),
   'eve-native': (fileMap) => adaptEveNative(fileMap),
@@ -82,7 +82,10 @@ export function runAdaptor(dataset) {
   if (!handler) throw new Error(`Unknown adaptor: ${entry.adaptor}`);
   const adaptorRows = dataset.adaptorRows ?? rows;
   const handlerRows = entry.adaptor === "ha-matter-ws" ? adaptorRows : rows;
-  const result = handler(fileMap, handlerRows, entry);
+  const result = handler(fileMap, handlerRows, entry, {
+    fileCaptureTimes: dataset.fileCaptureTimes ?? {},
+    auxiliaryFiles: dataset.auxiliaryFiles ?? {},
+  });
   if (entry.source !== "thread-watch") {
     applyCanonicalReedFacts(result, adaptorRows);
   }
